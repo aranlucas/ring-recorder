@@ -11,7 +11,7 @@ futures-util = "0.3"
 tokio = {version="1",features=["full"]}
 tokio-tungstenite = "0.28"
 serde_json = "1"
-webrtc = "0.14"
+webrtc = "0.21"
 mp4 = "0.14"
 h264-reader = "0.8"
 

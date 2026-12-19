@@ -1,0 +1,19 @@
+[package]
+name = "ring-recorder"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+fs2 = "0.4"
+futures-util = "0.3"
+tokio = {version="1",features=["full"]}
+tokio-tungstenite = "0.28"
+serde_json = "1"
+webrtc = "0.14"
+mp4 = "0.14"
+h264-reader = "0.8"
+
+[profile.release]
+strip = true

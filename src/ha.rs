@@ -1,0 +1,100 @@
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::{
+    net::TcpStream,
+    time::{Duration, timeout},
+};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use webrtc::peer_connection::{RTCPeerConnection, sdp::session_description::RTCSessionDescription};
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+const WAIT: Duration = Duration::from_secs(10);
+
+async fn send(ws: &mut Socket, v: Value) -> Result<()> {
+    ws.send(Message::Text(v.to_string().into())).await?;
+    Ok(())
+}
+
+pub async fn next(ws: &mut Socket) -> Result<Value> {
+    loop {
+        let message = match timeout(Duration::from_secs(25), ws.next()).await {
+            Err(_) => {
+                ws.send(Message::Ping(Default::default())).await?;
+                timeout(WAIT, ws.next()).await?
+            }
+            Ok(message) => message,
+        };
+        match message {
+            Some(Ok(Message::Text(s))) => {
+                let v: Value = serde_json::from_str(&s)?;
+                ensure!(
+                    v["success"] != false,
+                    "HA request failed: {}",
+                    v["error"]["code"]
+                );
+                return Ok(v);
+            }
+            Some(Ok(Message::Ping(_))) => ws.flush().await?,
+            Some(Ok(Message::Pong(_))) => {}
+            _ => bail!("HA websocket disconnected"),
+        }
+    }
+}
+
+pub async fn socket() -> Result<Socket> {
+    let (mut ws, _) = timeout(WAIT, connect_async("ws://127.0.0.1:8123/api/websocket")).await??;
+    timeout(WAIT, next(&mut ws)).await??;
+    let token = std::fs::read_to_string("/run/ha-token")?;
+    send(&mut ws, json!({"type":"auth","access_token":token.trim()})).await?;
+    ensure!(
+        timeout(WAIT, next(&mut ws)).await??["type"] == "auth_ok",
+        "HA authentication failed"
+    );
+    Ok(ws)
+}
+
+pub async fn subscribe(ws: &mut Socket) -> Result<()> {
+    send(ws,json!({"id":1,"type":"subscribe_trigger","trigger":{"platform":"state","entity_id":super::EVENTS}})).await?;
+    ensure!(
+        timeout(WAIT, next(ws)).await??["success"] == true,
+        "subscription failed"
+    );
+    Ok(())
+}
+
+pub async fn signal(pc: &RTCPeerConnection, camera: &str) -> Result<()> {
+    let mut ws = socket().await?;
+    let offer = pc.create_offer(None).await?;
+    let mut gathering = pc.gathering_complete_promise().await;
+    pc.set_local_description(offer).await?;
+    gathering.recv().await;
+    let sdp = pc.local_description().await.context("no local SDP")?.sdp;
+    send(&mut ws,json!({"id":1,"type":"camera/webrtc/offer","entity_id":format!("camera.{camera}_live_view"),"offer":sdp})).await?;
+    loop {
+        let msg = next(&mut ws).await?;
+        let event = &msg["event"];
+        match event["type"].as_str() {
+            Some("answer") => {
+                let answer = event["answer"].as_str().context("missing SDP")?;
+                pc.set_remote_description(RTCSessionDescription::answer(answer.to_owned())?)
+                    .await?;
+            }
+            Some("candidate") => {
+                let c = &event["candidate"];
+                if let Some(candidate) = c["candidate"].as_str().filter(|s| !s.is_empty()) {
+                    pc.add_ice_candidate(
+                        webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
+                            candidate: candidate.into(),
+                            sdp_mline_index: Some(c["sdpMLineIndex"].as_u64().unwrap_or(0) as u16),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                }
+            }
+            Some("error") => bail!("camera error: {}", event["code"]),
+            _ => {}
+        }
+    }
+}

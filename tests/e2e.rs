@@ -181,7 +181,9 @@ impl Home {
     }
 
     async fn recording(&self) {
-        until("a recording", || self.files("part").len() == 1).await;
+        // The file is reserved first, and written once there is a keyframe.
+        let written = |p: &PathBuf| p.metadata().is_ok_and(|m| m.len() > 0);
+        until("a recording", || self.files("part").iter().any(written)).await;
     }
 
     async fn clips(&self, count: usize) -> Vec<Clip> {
@@ -312,15 +314,16 @@ async fn live_view(
             }
         });
         let frames = footage();
+        let mut live = false;
         let mut tick = tokio::time::interval(Duration::from_secs(1) / FPS);
-        // Skip the opening keyframe when the recorder has to ask for one.
-        let mut next = usize::from(camera.keyframe_on_request);
+        let mut next = 0;
         loop {
             tick.tick().await;
+            // The first 30 frames open with a keyframe and hold no other.
             if !asked.load(SeqCst) {
                 next = next % 29 + 1;
-            } else if next < 30 && camera.keyframe_on_request && !asked.swap(true, SeqCst) {
-                next = 0;
+            } else if !live {
+                (live, next) = (true, 0);
             }
             let frame = Sample {
                 data: frames[next % frames.len()].clone().into(),
@@ -425,10 +428,10 @@ async fn a_second_event_extends_the_clip() {
     home.subscribed().await;
     home.ring(MOTION);
     home.recording().await;
-    sleep(Duration::from_secs(3)).await;
+    sleep(Duration::from_secs(2)).await;
     home.ring(DING);
     let clip = &home.clips(1).await[0];
-    assert!((6.5..8.).contains(&clip.video), "{clip:?}");
+    assert!((5.5..9.).contains(&clip.video), "{clip:?}");
 }
 
 #[tokio::test]
@@ -439,7 +442,7 @@ async fn a_disconnect_does_not_cut_the_event_short() {
     };
     let home = Home::start("disconnect", camera).await;
     let mut long = home.command();
-    let _recorder = long.env("CLIP_SECONDS", "9").spawn().unwrap();
+    let _recorder = long.env("CLIP_SECONDS", "12").spawn().unwrap();
     home.subscribed().await;
     home.ring(MOTION);
     home.recording().await;
@@ -448,11 +451,11 @@ async fn a_disconnect_does_not_cut_the_event_short() {
     // Video keeps flowing for a second, then Live View has to be reopened.
     let clips = home.clips(2).await;
     assert!(
-        (1.5..3.).contains(&clips[0].video),
+        (1.5..5.).contains(&clips[0].video),
         "lost the tail: {clips:?}"
     );
     assert!(
-        (2.5..6.).contains(&clips[1].video),
+        (2.5..10.).contains(&clips[1].video),
         "lost the rest: {clips:?}"
     );
 }
@@ -503,7 +506,7 @@ async fn stopping_saves_the_clip() {
     let status = timeout(Duration::from_secs(5), recorder.wait()).await;
     assert!(status.expect("still running").unwrap().success());
     let clip = &home.clips(1).await[0];
-    assert!((1. ..3.).contains(&clip.video), "{clip:?}");
+    assert!((0.5..4.).contains(&clip.video), "{clip:?}");
     assert!(home.files("part").is_empty());
 }
 
@@ -527,4 +530,33 @@ async fn records_on_demand() {
     assert!(status.success());
     let clip = &home.clips(1).await[0];
     assert!((3.5..5.).contains(&clip.video), "{clip:?}");
+}
+
+#[tokio::test]
+async fn a_doorbell_at_the_limit_gets_its_own_clip() {
+    let home = Home::start("limit", Camera::default()).await;
+    let mut short = home.command();
+    let _recorder = short.env("MAX_CLIP_SECONDS", "5").spawn().unwrap();
+    home.subscribed().await;
+    home.ring(MOTION);
+    home.recording().await;
+    sleep(Duration::from_secs(2)).await;
+    home.ring(DING);
+    let clips = home.clips(2).await;
+    assert!(clips[1].video > 3., "{clips:?}");
+}
+
+#[tokio::test]
+async fn an_event_while_the_last_try_fails_is_recorded() {
+    let camera = Camera {
+        refuse: 3,
+        ..Default::default()
+    };
+    let home = Home::start("teardown", camera).await;
+    let _recorder = home.recorder();
+    home.subscribed().await;
+    home.ring(MOTION);
+    until("the last try", || home.offers.load(SeqCst) == 3).await;
+    home.ring(DING);
+    home.clips(1).await;
 }

@@ -8,7 +8,6 @@ use mp4_atom::{
 use std::{
     fs::File,
     io::{BufWriter, Seek, SeekFrom, Write},
-    path::Path,
 };
 
 pub const VIDEO_RATE: u32 = 90_000;
@@ -34,7 +33,7 @@ pub struct Movie {
 }
 
 impl Movie {
-    pub fn create(path: &Path, sps: &[u8], pps: &[u8], size: (u16, u16)) -> Result<Self> {
+    pub fn create(file: File, sps: &[u8], pps: &[u8], size: (u16, u16)) -> Result<Self> {
         let mut head = Vec::new();
         Ftyp {
             major_brand: b"isom".into(),
@@ -56,7 +55,7 @@ impl Movie {
             avcc: Avcc::new(sps, pps)?,
             ..Default::default()
         };
-        let mut file = BufWriter::new(File::create_new(path)?);
+        let mut file = BufWriter::new(file);
         file.write_all(&head)?;
         Ok(Self {
             file,
@@ -91,8 +90,8 @@ impl Movie {
     }
 
     #[cfg(test)]
-    pub fn frames(&self) -> usize {
-        self.video.len()
+    pub fn times(&self) -> Vec<i64> {
+        self.video.iter().map(|s| s.time).collect()
     }
 
     fn append(&mut self, time: i64, key: bool, data: &[u8]) -> Result<Sample> {
@@ -108,7 +107,7 @@ impl Movie {
     }
 
     pub fn finish(mut self, video: &Clock, audio: &Clock) -> Result<()> {
-        ensure!(self.video.len() > 1, "no video samples");
+        ensure!(!self.video.is_empty(), "no video");
         let start = self.video[0].time;
         let lead = audio.ahead_of(video);
         let seconds = |s: &Sample| {
@@ -189,7 +188,8 @@ fn track(id: u32, rate: u32, samples: &[Sample], delay: u64, codec: Codec) -> Tr
     let mut total = 0;
     let steps = samples.windows(2).map(|s| (s[1].time - s[0].time) as u32);
     // Nothing follows the last sample, so give it the length of the one before.
-    for step in steps.clone().chain(steps.clone().next_back()) {
+    let last = steps.clone().next_back().unwrap_or(rate / 15);
+    for step in steps.chain([last]) {
         total += u64::from(step);
         match stts.last_mut() {
             Some(run) if run.sample_delta == step => run.sample_count += 1,

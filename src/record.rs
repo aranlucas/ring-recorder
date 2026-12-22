@@ -4,7 +4,14 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use chrono::Local;
-use std::{fs, io::Read, path::PathBuf, pin::pin, sync::Arc, time::Duration};
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    pin::pin,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, oneshot},
     time::{Instant, sleep_until, timeout},
@@ -173,7 +180,8 @@ async fn fill(
         }
         if waiting && clip.started() {
             if supervised {
-                println!("{RECORDING}");
+                // The supervisor may be gone when everything is shutting down.
+                let _ = writeln!(std::io::stdout(), "{RECORDING}");
             } else {
                 end = Some(Instant::now() + seconds("CLIP_SECONDS", 60)?);
             }
@@ -206,36 +214,57 @@ async fn stopped(supervised: bool) {
     }
 }
 
-/// A name for a new clip, moved on a second when that one is taken.
-fn name(camera: &str) -> Result<PathBuf> {
-    let dir = crate::root().join(camera);
-    fs::create_dir_all(&dir)?;
+/// Reserves a name for a new clip by creating its `.part` file, and moves on a
+/// second when that name is taken. Whoever holds the file owns the name.
+fn reserve(dir: &Path) -> Result<(PathBuf, File)> {
+    fs::create_dir_all(dir)?;
     let mut now = Local::now();
     loop {
         let path = dir.join(format!("{}.mp4", now.format(crate::STAMP)));
-        if !path.exists() && !path.with_extension("part").exists() {
-            return Ok(path);
+        let part = path.with_extension("part");
+        match File::create_new(&part) {
+            // The last owner of the name may have just saved its clip.
+            Ok(_) if path.exists() => fs::remove_file(part)?,
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
         }
         now += chrono::Duration::seconds(1);
     }
 }
 
 pub async fn record(camera: &str, supervised: bool) -> Result<()> {
-    let path = name(camera)?;
-    let tmp = path.with_extension("part");
-    let pc = connect().await?;
-    eprintln!("{camera} opening Live View");
-    let mut clip = Clip::new(tmp.clone());
-    let result = fill(&pc, camera, &mut clip, supervised).await;
+    let (path, file) = reserve(&crate::root().join(camera))?;
+    let part = path.with_extension("part");
+    let mut clip = Clip::new(file);
+    let result = async {
+        let pc = connect().await?;
+        eprintln!("{camera} opening Live View");
+        let result = fill(&pc, camera, &mut clip, supervised).await;
+        Ok::<_, anyhow::Error>((pc, result))
+    }
+    .await;
     // Save before closing the connection, which can hang when the network is gone.
-    let created = clip.started();
     let saved = clip
         .finish()
-        .and_then(|_| Ok(fs::rename(&tmp, &path)?))
+        .and_then(|_| Ok(fs::rename(&part, &path)?))
         .map(|_| eprintln!("saved {}", path.display()));
-    if saved.is_err() && created {
-        let _ = fs::remove_file(&tmp);
+    if saved.is_err() {
+        let _ = fs::remove_file(&part);
     }
+    let (pc, result) = result?;
     let _ = timeout(Duration::from_secs(2), pc.close()).await;
     result.and(saved)
+}
+
+#[test]
+fn clips_never_share_a_name() {
+    let dir = std::env::temp_dir().join(format!("ring-names-{}", std::process::id()));
+    let (first, _file) = reserve(&dir).unwrap();
+    let (second, _file) = reserve(&dir).unwrap();
+    assert_ne!(first, second);
+    fs::rename(first.with_extension("part"), &first).unwrap();
+    let (third, _file) = reserve(&dir).unwrap();
+    assert!(third != first && third != second);
+    fs::remove_dir_all(dir).unwrap();
 }

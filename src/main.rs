@@ -77,10 +77,17 @@ async fn main() -> Result<()> {
     results.into_iter().collect()
 }
 
-fn camera(entity: &str) -> Option<&'static str> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    Motion,
+    Doorbell,
+}
+
+fn camera(entity: &str) -> Option<(&'static str, Event)> {
     match entity {
-        "event.front_door_motion" | "event.front_door_ding" => Some("front_door"),
-        "event.garage_motion" => Some("garage"),
+        "event.front_door_motion" => Some(("front_door", Event::Motion)),
+        "event.front_door_ding" => Some(("front_door", Event::Doorbell)),
+        "event.garage_motion" => Some(("garage", Event::Motion)),
         _ => None,
     }
 }
@@ -100,16 +107,16 @@ fn recent(state: &str) -> bool {
 struct Seen(HashMap<String, String>);
 
 impl Seen {
-    /// The cameras with new events in a `subscribe_entities` message.
-    fn update(&mut self, event: &Value) -> Vec<&'static str> {
+    /// The new events in a `subscribe_entities` message.
+    fn update(&mut self, event: &Value) -> Vec<(&'static str, Event)> {
         let added = event["a"].as_object().into_iter().flatten();
         let changed = event["c"].as_object().into_iter().flatten();
         let states = added
             .map(|(entity, state)| (entity, &state["s"]))
             .chain(changed.map(|(entity, diff)| (entity, &diff["+"]["s"])));
-        let mut cameras = vec![];
+        let mut events = vec![];
         for (entity, state) in states {
-            let (Some(camera), Some(state)) = (camera(entity), state.as_str()) else {
+            let (Some(event), Some(state)) = (camera(entity), state.as_str()) else {
                 continue;
             };
             // An entity that was unavailable comes back with its old time.
@@ -118,11 +125,9 @@ impl Seen {
             }
             println!("Triggered by {entity}");
             self.0.insert(entity.clone(), state.to_owned());
-            if !cameras.contains(&camera) {
-                cameras.push(camera);
-            }
+            events.push(event);
         }
-        cameras
+        events
     }
 }
 
@@ -177,7 +182,7 @@ fn maintain() -> Result<()> {
     Ok(())
 }
 
-type Cameras = HashMap<&'static str, UnboundedSender<()>>;
+type Cameras = HashMap<&'static str, UnboundedSender<Event>>;
 
 async fn stream_events(cameras: &Cameras, seen: &mut Seen) -> Result<()> {
     let mut ws = ha::socket().await?;
@@ -185,8 +190,8 @@ async fn stream_events(cameras: &Cameras, seen: &mut Seen) -> Result<()> {
     println!("Listening for {}", EVENTS.join(", "));
     loop {
         let msg = ha::next(&mut ws).await?;
-        for camera in seen.update(&msg["event"]) {
-            let _ = cameras[camera].send(());
+        for (camera, event) in seen.update(&msg["event"]) {
+            let _ = cameras[camera].send(event);
         }
     }
 }
@@ -242,19 +247,22 @@ mod tests {
         let old = at(-120);
         let snapshot = json!({"a":{
             motion:{"s":old}, "event.front_door_ding":{"s":"unknown"}, "event.garage_motion":{"s":at(-3)}}});
-        assert_eq!(seen.update(&snapshot), ["garage"]);
+        assert_eq!(seen.update(&snapshot), [("garage", Event::Motion)]);
         assert!(seen.update(&snapshot).is_empty());
         let change = |entity: &str, state: &str| json!({"c":{entity:{"+":{"s":state}}}});
         assert!(seen.update(&change(motion, "unavailable")).is_empty());
         assert!(seen.update(&change(motion, &old)).is_empty());
         assert!(seen.update(&change(motion, &at(60))).is_empty());
         let now = at(0);
-        assert_eq!(seen.update(&change(motion, &now)), ["front_door"]);
+        assert_eq!(
+            seen.update(&change(motion, &now)),
+            [("front_door", Event::Motion)]
+        );
         assert!(seen.update(&change(motion, "unavailable")).is_empty());
         assert!(seen.update(&change(motion, &now)).is_empty());
         assert_eq!(
             seen.update(&change("event.front_door_ding", &now)),
-            ["front_door"]
+            [("front_door", Event::Doorbell)]
         );
         assert!(seen.update(&change("light.porch", &now)).is_empty());
         assert!(

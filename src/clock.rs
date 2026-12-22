@@ -19,16 +19,15 @@ impl Clock {
         }
     }
 
-    /// Undoes the wrap at 32 bits.
-    pub fn extend(&mut self, rtp: u32) -> i64 {
+    /// Undoes the wrap at 32 bits, for a time near the last packet's.
+    pub fn time(&self, rtp: u32) -> i64 {
         let last = self.last.unwrap_or(rtp.into());
-        let time = last + i64::from(rtp.wrapping_sub(last as u32) as i32);
-        self.last = Some(time);
-        time
+        last + i64::from(rtp.wrapping_sub(last as u32) as i32)
     }
 
     pub fn arrived(&mut self, rtp: u32, seconds: f64) -> i64 {
-        let time = self.extend(rtp);
+        let time = self.time(rtp);
+        self.last = Some(time);
         self.arrival = self.arrival.min(seconds - time as f64 / self.rate);
         time
     }
@@ -37,7 +36,7 @@ impl Clock {
     pub fn reported(&mut self, rtp: u32, ntp: u64) {
         if self.last.is_some() {
             let seconds = ntp as f64 / 2f64.powi(32);
-            self.report = Some(seconds - self.extend(rtp) as f64 / self.rate);
+            self.report = Some(seconds - self.time(rtp) as f64 / self.rate);
         }
     }
 

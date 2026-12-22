@@ -14,6 +14,10 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     patterns: ["*"]
+    ignore:
+      # 0.20 replaced the API this uses. Move to it by hand.
+      - dependency-name: "webrtc"
+        versions: [">=0.18"]
     multi-ecosystem-group: "all-updates"
 
   - package-ecosystem: "github-actions"

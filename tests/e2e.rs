@@ -1,0 +1,562 @@
+//! Runs the real recorder against a fake Home Assistant whose camera is a real
+//! WebRTC peer, so a dependency bump that compiles but cannot record fails here.
+use futures_util::{SinkExt, StreamExt};
+use mp4_atom::{Any, Codec, Moov, ReadFrom};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    process::{Child, Command},
+    sync::{broadcast, mpsc},
+    time::{Instant, sleep, timeout},
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+use webrtc::{
+    api::{
+        APIBuilder, interceptor_registry::register_default_interceptors, media_engine::MediaEngine,
+    },
+    interceptor::registry::Registry,
+    media::Sample,
+    peer_connection::{RTCPeerConnection, sdp::session_description::RTCSessionDescription},
+    rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication,
+    rtp_transceiver::rtp_codec::RTCRtpCodecCapability,
+    track::track_local::track_local_static_sample::TrackLocalStaticSample,
+};
+
+const MOTION: &str = "event.front_door_motion";
+const DING: &str = "event.front_door_ding";
+const FPS: u32 = 15;
+
+/// How the fake camera behaves. The default is a healthy one with sound.
+#[derive(Clone, Copy, Default)]
+struct Camera {
+    silent: bool,
+    /// Refuse this many offers before accepting one.
+    refuse: usize,
+    /// Keep sending for this long after its Home Assistant session is gone.
+    linger: Duration,
+    /// Send no keyframe until the recorder asks for one.
+    keyframe_on_request: bool,
+}
+
+struct Home {
+    url: String,
+    dir: PathBuf,
+    states: Mutex<HashMap<String, String>>,
+    changes: broadcast::Sender<String>,
+    hangup: broadcast::Sender<()>,
+    offline: AtomicBool,
+    offers: AtomicUsize,
+    camera: Camera,
+}
+
+impl Home {
+    async fn start(name: &str, camera: Camera) -> Arc<Self> {
+        let dir = std::env::temp_dir().join(format!("ring-e2e-{name}-{}", std::process::id()));
+        fs::create_dir_all(dir.join("clips")).unwrap();
+        fs::write(dir.join("token"), "secret\n").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let home = Arc::new(Self {
+            url: format!("ws://{}/api/websocket", listener.local_addr().unwrap()),
+            dir,
+            states: Mutex::new([MOTION, DING].map(|e| (e.into(), "unknown".into())).into()),
+            changes: broadcast::channel(16).0,
+            hangup: broadcast::channel(16).0,
+            offline: AtomicBool::new(false),
+            offers: AtomicUsize::new(0),
+            camera,
+        });
+        let server = home.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                if !server.offline.load(SeqCst) {
+                    tokio::spawn(server.clone().serve(stream));
+                }
+            }
+        });
+        home
+    }
+
+    async fn serve(self: Arc<Self>, stream: tokio::net::TcpStream) {
+        let Ok(mut ws) = accept_async(stream).await else {
+            return;
+        };
+        let (out, mut outbox) = mpsc::unbounded_channel::<Value>();
+        let (mut changes, mut hangup) = (self.changes.subscribe(), self.hangup.subscribe());
+        let mut subscription = None;
+        // Dropped with the connection, which is how Home Assistant ends Live View.
+        let mut session = None;
+        out.send(json!({"type":"auth_required"})).unwrap();
+        loop {
+            let message = tokio::select! {
+                Some(v) = outbox.recv() => {
+                    if ws.send(Message::Text(v.to_string().into())).await.is_err() { return }
+                    continue;
+                }
+                Ok(entity) = changes.recv() => {
+                    if let Some(id) = &subscription {
+                        let state = self.states.lock().unwrap()[&entity].clone();
+                        out.send(json!({"id":id,"type":"event","event":{"c":{entity:{"+":{"s":state}}}}})).unwrap();
+                    }
+                    continue;
+                }
+                _ = hangup.recv() => return,
+                message = ws.next() => message,
+            };
+            let Some(Ok(Message::Text(text))) = message else {
+                if matches!(message, Some(Ok(_))) {
+                    continue;
+                }
+                return;
+            };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let id = request["id"].clone();
+            let ok = json!({"id":id,"type":"result","success":true,"result":null});
+            match request["type"].as_str().unwrap() {
+                "auth" => {
+                    assert_eq!(request["access_token"], "secret");
+                    out.send(json!({"type":"auth_ok"})).unwrap();
+                }
+                "subscribe_entities" => {
+                    out.send(ok).unwrap();
+                    let states: serde_json::Map<_, _> = (self.states.lock().unwrap().iter())
+                        .map(|(entity, state)| (entity.clone(), json!({"s":state})))
+                        .collect();
+                    out.send(json!({"id":id,"type":"event","event":{"a":states}}))
+                        .unwrap();
+                    subscription = Some(id);
+                }
+                "camera/webrtc/offer" => {
+                    out.send(ok).unwrap();
+                    let offers = self.offers.fetch_add(1, SeqCst);
+                    if offers < self.camera.refuse {
+                        out.send(json!({"id":id,"type":"event","event":{"type":"error","code":"busy","message":"camera busy"}})).unwrap();
+                        continue;
+                    }
+                    let sdp = request["offer"].as_str().unwrap().to_owned();
+                    session = Some(live_view(self.camera, sdp, id, out.clone()).await);
+                }
+                other => panic!("unexpected request {other}"),
+            }
+            let _ = &session;
+        }
+    }
+
+    /// A camera event, as Ring's event entities report it: the state is its time.
+    fn ring(&self, entity: &str) {
+        let now = chrono::Utc::now().to_rfc3339();
+        self.states.lock().unwrap().insert(entity.into(), now);
+        let _ = self.changes.send(entity.into());
+    }
+
+    fn recorder(&self) -> Child {
+        self.command().spawn().unwrap()
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ring-recorder"));
+        command
+            .env("HA_URL", &self.url)
+            .env("HA_TOKEN_FILE", self.dir.join("token"))
+            .env("CLIPS_DIR", self.dir.join("clips"))
+            .env("CLIP_SECONDS", "4")
+            .env("MAX_CLIP_SECONDS", "12")
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn subscribed(&self) {
+        // The recorder's listener is the only idle connection before an event.
+        until("the listener", || self.changes.receiver_count() > 0).await;
+        sleep(Duration::from_millis(300)).await;
+    }
+
+    async fn recording(&self) {
+        // The file is reserved first, and written once there is a keyframe.
+        let written = |p: &PathBuf| p.metadata().is_ok_and(|m| m.len() > 0);
+        until("a recording", || self.files("part").iter().any(written)).await;
+    }
+
+    async fn clips(&self, count: usize) -> Vec<Clip> {
+        until("the clips", || self.files("mp4").len() >= count).await;
+        self.files("mp4").iter().map(|p| Clip::read(p)).collect()
+    }
+
+    fn files(&self, extension: &str) -> Vec<PathBuf> {
+        let mut files: Vec<_> = fs::read_dir(self.dir.join("clips/front_door"))
+            .into_iter()
+            .flatten()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == extension))
+            .collect();
+        files.sort();
+        files
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        if std::env::var_os("KEEP_CLIPS").is_none() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(25);
+    while !done() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+struct Session {
+    pc: Arc<RTCPeerConnection>,
+    linger: Duration,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let (pc, linger) = (self.pc.clone(), self.linger);
+        tokio::spawn(async move {
+            sleep(linger).await;
+            let _ = pc.close().await;
+        });
+    }
+}
+
+async fn live_view(
+    camera: Camera,
+    offer: String,
+    id: Value,
+    out: mpsc::UnboundedSender<Value>,
+) -> Session {
+    let mut media = MediaEngine::default();
+    media.register_default_codecs().unwrap();
+    let registry = register_default_interceptors(Registry::new(), &mut media).unwrap();
+    let api = APIBuilder::new()
+        .with_media_engine(media)
+        .with_interceptor_registry(registry)
+        .build();
+    let pc = Arc::new(api.new_peer_connection(Default::default()).await.unwrap());
+    let track = |mime: &str, clock_rate, channels| {
+        let codec = RTCRtpCodecCapability {
+            mime_type: mime.into(),
+            clock_rate,
+            channels,
+            ..Default::default()
+        };
+        Arc::new(TrackLocalStaticSample::new(
+            codec,
+            mime.into(),
+            "ring".into(),
+        ))
+    };
+    let video = track("video/H264", 90_000, 0);
+    let audio = track("audio/opus", 48_000, 2);
+    let sender = pc.add_track(video.clone()).await.unwrap();
+    if !camera.silent {
+        pc.add_track(audio.clone()).await.unwrap();
+    }
+    let asked = Arc::new(AtomicBool::new(!camera.keyframe_on_request));
+    let requested = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((packets, _)) = sender.read_rtcp().await {
+            if packets
+                .iter()
+                .any(|p| p.as_any().is::<PictureLossIndication>())
+            {
+                requested.store(true, SeqCst);
+            }
+        }
+    });
+    pc.set_remote_description(RTCSessionDescription::offer(offer).unwrap())
+        .await
+        .unwrap();
+    let answer = pc.create_answer(None).await.unwrap();
+    let mut gathered = pc.gathering_complete_promise().await;
+    pc.set_local_description(answer).await.unwrap();
+    let _ = gathered.recv().await;
+    let sdp = pc.local_description().await.unwrap().sdp;
+    out.send(json!({"id":id,"type":"event","event":{"type":"answer","answer":sdp}}))
+        .unwrap();
+
+    let (connected, mut ready) = mpsc::channel(1);
+    pc.on_peer_connection_state_change(Box::new(move |state| {
+        if state.to_string() == "connected" {
+            let _ = connected.try_send(());
+        }
+        Box::pin(async {})
+    }));
+    tokio::spawn(async move {
+        ready.recv().await;
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tick.tick().await;
+                let silence = Sample {
+                    data: vec![0xf8, 0xff, 0xfe].into(),
+                    duration: Duration::from_millis(20),
+                    ..Default::default()
+                };
+                if audio.write_sample(&silence).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let frames = footage();
+        let mut live = false;
+        let mut tick = tokio::time::interval(Duration::from_secs(1) / FPS);
+        let mut next = 0;
+        loop {
+            tick.tick().await;
+            // The first 30 frames open with a keyframe and hold no other.
+            if !asked.load(SeqCst) {
+                next = next % 29 + 1;
+            } else if !live {
+                (live, next) = (true, 0);
+            }
+            let frame = Sample {
+                data: frames[next % frames.len()].clone().into(),
+                duration: Duration::from_secs(1) / FPS,
+                ..Default::default()
+            };
+            next += 1;
+            if video.write_sample(&frame).await.is_err() {
+                return;
+            }
+        }
+    });
+    Session {
+        pc,
+        linger: camera.linger,
+    }
+}
+
+/// Four seconds of H.264, one access unit per frame, with a keyframe every 30.
+fn footage() -> Vec<Vec<u8>> {
+    let data = include_bytes!("camera.h264");
+    let mut starts: Vec<_> = (0..data.len() - 3)
+        .filter(|&i| data[i..i + 3] == [0, 0, 1])
+        .collect();
+    starts.push(data.len());
+    let mut frames = vec![vec![]];
+    for nal in starts.windows(2) {
+        let nal = &data[nal[0]..nal[1]];
+        frames.last_mut().unwrap().extend_from_slice(nal);
+        if matches!(nal[3] & 31, 1 | 5) {
+            frames.push(vec![]);
+        }
+    }
+    frames.pop();
+    frames
+}
+
+#[derive(Debug)]
+struct Clip {
+    video: f64,
+    audio: Option<f64>,
+    frames: usize,
+}
+
+impl Clip {
+    fn read(path: &Path) -> Self {
+        let mut file = fs::File::open(path).unwrap();
+        let moov: Moov = std::iter::from_fn(|| Option::<Any>::read_from(&mut file).unwrap())
+            .find_map(|atom| match atom {
+                Any::Moov(moov) => Some(moov),
+                _ => None,
+            })
+            .expect("no moov");
+        let mut clip = Self {
+            video: 0.,
+            audio: None,
+            frames: 0,
+        };
+        for trak in &moov.trak {
+            let stbl = &trak.mdia.minf.stbl;
+            let ticks: u64 = stbl
+                .stts
+                .entries
+                .iter()
+                .map(|e| u64::from(e.sample_count) * u64::from(e.sample_delta))
+                .sum();
+            let seconds = ticks as f64 / f64::from(trak.mdia.mdhd.timescale);
+            match &stbl.stsd.codecs[0] {
+                Codec::Avc1(_) => {
+                    clip.video = seconds;
+                    clip.frames = stbl
+                        .stts
+                        .entries
+                        .iter()
+                        .map(|e| e.sample_count as usize)
+                        .sum();
+                }
+                Codec::Opus(_) => clip.audio = Some(seconds),
+                other => panic!("unexpected codec {other:?}"),
+            }
+        }
+        clip
+    }
+}
+
+#[tokio::test]
+async fn records_an_event_with_sound() {
+    let home = Home::start("sound", Camera::default()).await;
+    let _recorder = home.recorder();
+    home.subscribed().await;
+    home.ring(MOTION);
+    let clip = &home.clips(1).await[0];
+    assert!((3.5..5.).contains(&clip.video), "{clip:?}");
+    let audio = clip.audio.expect("the clip is silent");
+    assert!((audio - clip.video).abs() < 0.5, "{clip:?}");
+}
+
+#[tokio::test]
+async fn a_second_event_extends_the_clip() {
+    let home = Home::start("extend", Camera::default()).await;
+    let _recorder = home.recorder();
+    home.subscribed().await;
+    home.ring(MOTION);
+    home.recording().await;
+    sleep(Duration::from_secs(2)).await;
+    home.ring(DING);
+    let clip = &home.clips(1).await[0];
+    assert!((5.5..9.).contains(&clip.video), "{clip:?}");
+}
+
+#[tokio::test]
+async fn a_disconnect_does_not_cut_the_event_short() {
+    let camera = Camera {
+        linger: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let home = Home::start("disconnect", camera).await;
+    let mut long = home.command();
+    let _recorder = long.env("CLIP_SECONDS", "12").spawn().unwrap();
+    home.subscribed().await;
+    home.ring(MOTION);
+    home.recording().await;
+    sleep(Duration::from_millis(1000)).await;
+    home.hangup.send(()).unwrap();
+    // Video keeps flowing for a second, then Live View has to be reopened.
+    let clips = home.clips(2).await;
+    assert!(
+        (1.5..5.).contains(&clips[0].video),
+        "lost the tail: {clips:?}"
+    );
+    assert!(
+        (2.5..10.).contains(&clips[1].video),
+        "lost the rest: {clips:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_live_view_is_retried() {
+    let camera = Camera {
+        refuse: 1,
+        silent: true,
+        ..Default::default()
+    };
+    let home = Home::start("retry", camera).await;
+    let _recorder = home.recorder();
+    home.subscribed().await;
+    home.ring(MOTION);
+    let clip = &home.clips(1).await[0];
+    assert!(clip.video > 3.5 && clip.audio.is_none(), "{clip:?}");
+}
+
+#[tokio::test]
+async fn an_event_during_a_reconnect_is_recorded() {
+    let home = Home::start("reconnect", Camera::default()).await;
+    let _recorder = home.recorder();
+    home.subscribed().await;
+    home.offline.store(true, SeqCst);
+    home.hangup.send(()).unwrap();
+    sleep(Duration::from_millis(500)).await;
+    home.ring(DING);
+    sleep(Duration::from_millis(500)).await;
+    home.offline.store(false, SeqCst);
+    home.clips(1).await;
+    // The snapshot is replayed on every reconnect and must not record it again.
+    home.hangup.send(()).unwrap();
+    sleep(Duration::from_secs(7)).await;
+    assert_eq!(home.offers.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn stopping_saves_the_clip() {
+    let home = Home::start("stop", Camera::default()).await;
+    let mut recorder = home.recorder();
+    home.subscribed().await;
+    home.ring(MOTION);
+    home.recording().await;
+    sleep(Duration::from_millis(1500)).await;
+    let pid = recorder.id().unwrap().to_string();
+    Command::new("kill").arg(pid).status().await.unwrap();
+    let status = timeout(Duration::from_secs(5), recorder.wait()).await;
+    assert!(status.expect("still running").unwrap().success());
+    let clip = &home.clips(1).await[0];
+    assert!((0.5..4.).contains(&clip.video), "{clip:?}");
+    assert!(home.files("part").is_empty());
+}
+
+#[tokio::test]
+async fn asks_for_a_keyframe() {
+    let camera = Camera {
+        keyframe_on_request: true,
+        ..Default::default()
+    };
+    let home = Home::start("keyframe", camera).await;
+    let _recorder = home.recorder();
+    home.subscribed().await;
+    home.ring(MOTION);
+    home.clips(1).await;
+}
+
+#[tokio::test]
+async fn records_on_demand() {
+    let home = Home::start("demand", Camera::default()).await;
+    let status = home.command().arg("front_door").status().await.unwrap();
+    assert!(status.success());
+    let clip = &home.clips(1).await[0];
+    assert!((3.5..5.).contains(&clip.video), "{clip:?}");
+}
+
+#[tokio::test]
+async fn a_doorbell_at_the_limit_gets_its_own_clip() {
+    let home = Home::start("limit", Camera::default()).await;
+    let mut short = home.command();
+    let _recorder = short.env("MAX_CLIP_SECONDS", "5").spawn().unwrap();
+    home.subscribed().await;
+    home.ring(MOTION);
+    home.recording().await;
+    sleep(Duration::from_secs(2)).await;
+    home.ring(DING);
+    let clips = home.clips(2).await;
+    assert!(clips[1].video > 3., "{clips:?}");
+}
+
+#[tokio::test]
+async fn an_event_while_the_last_try_fails_is_recorded() {
+    let camera = Camera {
+        refuse: 3,
+        ..Default::default()
+    };
+    let home = Home::start("teardown", camera).await;
+    let _recorder = home.recorder();
+    home.subscribed().await;
+    home.ring(MOTION);
+    until("the last try", || home.offers.load(SeqCst) == 3).await;
+    home.ring(DING);
+    home.clips(1).await;
+}

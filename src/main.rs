@@ -1,25 +1,23 @@
+mod clock;
 mod ha;
+mod mp4;
+mod record;
+mod supervise;
 mod video;
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Local, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
-use tokio::{process::Command, time::timeout};
-use webrtc::{
-    api::{
-        APIBuilder, interceptor_registry::register_default_interceptors, media_engine::MediaEngine,
-        setting_engine::SettingEngine,
-    },
-    ice::network_type::NetworkType,
-    interceptor::registry::Registry,
-    rtp_transceiver::{
-        RTCRtpTransceiverInit, rtp_codec::RTPCodecType,
-        rtp_transceiver_direction::RTCRtpTransceiverDirection,
-    },
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::mpsc::{UnboundedSender, unbounded_channel},
+    task::JoinSet,
+    time::{sleep, timeout},
 };
 
 const EVENTS: [&str; 3] = [
@@ -29,70 +27,42 @@ const EVENTS: [&str; 3] = [
 ];
 const CAMERAS: [&str; 2] = ["front_door", "garage"];
 const STAMP: &str = "%Y-%m-%d_%H-%M-%S";
-const ROOT: &str = "/clips";
 
-async fn record(camera: &str) -> Result<()> {
-    let dir = Path::new(ROOT).join(camera);
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.mp4", Local::now().format(STAMP)));
-    let tmp = path.with_extension("part");
-    let mut media = MediaEngine::default();
-    media.register_default_codecs()?;
-    let registry = register_default_interceptors(Registry::new(), &mut media)?;
-    let mut settings = SettingEngine::default();
-    // IPv6 ICE succeeds on OrbStack but DTLS stalls.
-    settings.set_network_types(vec![NetworkType::Udp4]);
-    let api = APIBuilder::new()
-        .with_setting_engine(settings)
-        .with_media_engine(media)
-        .with_interceptor_registry(registry)
-        .build();
-    let pc = api.new_peer_connection(Default::default()).await?;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    pc.on_track(Box::new(move |track, _, _| {
-        let tx = tx.clone();
-        Box::pin(async move {
-            if track.kind() == RTPCodecType::Video {
-                let _ = tx.send(track).await;
-            } else {
-                // The SDK serializes track callbacks. Drain audio outside the callback so video can start.
-                tokio::spawn(async move { while track.read_rtp().await.is_ok() {} });
-            }
-        })
-    }));
-    for kind in [RTPCodecType::Audio, RTPCodecType::Video] {
-        pc.add_transceiver_from_kind(
-            kind,
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
-                send_encodings: vec![],
-            }),
-        )
-        .await?;
-    }
-    println!("{camera} opening Live View");
-    let mut clip = video::Clip::default();
-    let result = tokio::select! {
-        r=ha::signal(&pc,camera)=>r,
-        r=async {
-            let track=timeout(Duration::from_secs(25),rx.recv()).await?.context("no video")?;
-            println!("{camera} receiving {}",track.codec().capability.mime_type);
-            timeout(Duration::from_secs(90),clip.save(&track,&tmp)).await?
-        }=>r
+fn env(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.into())
+}
+
+fn root() -> PathBuf {
+    env("CLIPS_DIR", "/clips").into()
+}
+
+fn seconds(name: &str, default: u64) -> Result<Duration> {
+    let value = env(name, &default.to_string());
+    Ok(Duration::from_secs(value.parse().context(name.to_owned())?))
+}
+
+/// Docker stops a container with SIGTERM, which the first process in it ignores
+/// unless it asks for the signal.
+async fn terminated() {
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        return std::future::pending().await;
     };
-    let _ = pc.close().await;
-    if let Err(error) = clip.finish().and_then(|_| Ok(fs::rename(&tmp, &path)?)) {
-        let _ = fs::remove_file(&tmp);
-        result?;
-        return Err(error);
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
     }
-    println!("saved {}", path.display());
-    result
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut cameras = std::env::args().skip(1).collect::<Vec<_>>();
+    let supervised = cameras.first().is_some_and(|a| a == "--supervised");
+    if supervised {
+        cameras.remove(0);
+    }
     if cameras.is_empty() {
         return listen().await;
     }
@@ -102,26 +72,63 @@ async fn main() -> Result<()> {
     );
     cameras.sort();
     cameras.dedup();
-    let results = futures_util::future::join_all(cameras.iter().map(|c| record(c))).await;
+    let results =
+        futures_util::future::join_all(cameras.iter().map(|c| record::record(c, supervised))).await;
     results.into_iter().collect()
 }
 
-fn trigger(data: &Value) -> Option<&'static str> {
-    let entity = data["entity_id"].as_str()?;
-    let camera = match entity {
-        "event.front_door_motion" | "event.front_door_ding" => "front_door",
-        "event.garage_motion" => "garage",
-        _ => return None,
-    };
-    let old = data["from_state"]["state"].as_str()?;
-    let new = data["to_state"]["state"].as_str()?;
-    if old.is_empty() || old == new || old == "unavailable" {
-        return None;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    Motion,
+    Doorbell,
+}
+
+fn camera(entity: &str) -> Option<(&'static str, Event)> {
+    match entity {
+        "event.front_door_motion" => Some(("front_door", Event::Motion)),
+        "event.front_door_ding" => Some(("front_door", Event::Doorbell)),
+        "event.garage_motion" => Some(("garage", Event::Motion)),
+        _ => None,
     }
-    let age = Utc::now()
-        .signed_duration_since(DateTime::parse_from_rfc3339(new).ok()?)
-        .num_milliseconds();
-    (-5000..=30000).contains(&age).then_some(camera)
+}
+
+/// An event entity's state is the time of its last event.
+fn recent(state: &str) -> bool {
+    DateTime::parse_from_rfc3339(state).is_ok_and(|at| {
+        let age = Utc::now().signed_duration_since(at).num_milliseconds();
+        (-5000..=30000).contains(&age)
+    })
+}
+
+/// The last state of each entity, which outlives a connection. Home Assistant
+/// repeats current states on every subscription, so this is what tells an event
+/// that happened while we were away from one we already recorded.
+#[derive(Default)]
+struct Seen(HashMap<String, String>);
+
+impl Seen {
+    /// The new events in a `subscribe_entities` message.
+    fn update(&mut self, event: &Value) -> Vec<(&'static str, Event)> {
+        let added = event["a"].as_object().into_iter().flatten();
+        let changed = event["c"].as_object().into_iter().flatten();
+        let states = added
+            .map(|(entity, state)| (entity, &state["s"]))
+            .chain(changed.map(|(entity, diff)| (entity, &diff["+"]["s"])));
+        let mut events = vec![];
+        for (entity, state) in states {
+            let (Some(event), Some(state)) = (camera(entity), state.as_str()) else {
+                continue;
+            };
+            // An entity that was unavailable comes back with its old time.
+            if !recent(state) || self.0.get(entity).is_some_and(|old| old == state) {
+                continue;
+            }
+            println!("Triggered by {entity}");
+            self.0.insert(entity.clone(), state.to_owned());
+            events.push(event);
+        }
+        events
+    }
 }
 
 fn cleanup(root: &Path, limit: u64) -> Result<()> {
@@ -167,50 +174,25 @@ fn cleanup(root: &Path, limit: u64) -> Result<()> {
 }
 
 fn maintain() -> Result<()> {
-    cleanup(Path::new(ROOT), 5_000_000_000)?;
+    cleanup(&root(), 5_000_000_000)?;
     ensure!(
-        fs2::available_space(ROOT)? >= 2_000_000_000,
+        fs2::available_space(root())? >= 2_000_000_000,
         "less than 2 GB free"
     );
     Ok(())
 }
 
-type Active = std::collections::HashMap<&'static str, tokio::task::JoinHandle<()>>;
+type Cameras = HashMap<&'static str, UnboundedSender<Event>>;
 
-async fn capture(camera: &'static str) -> Result<()> {
-    maintain()?;
-    // Release the WebRTC and jitter buffers completely between events.
-    let status = Command::new(std::env::current_exe()?)
-        .arg(camera)
-        .kill_on_drop(true)
-        .status()
-        .await?;
-    ensure!(status.success(), "recorder exited with {status}");
-    maintain()
-}
-
-async fn stream_events(active: &mut Active) -> Result<()> {
+async fn stream_events(cameras: &Cameras, seen: &mut Seen) -> Result<()> {
     let mut ws = ha::socket().await?;
     ha::subscribe(&mut ws).await?;
     println!("Listening for {}", EVENTS.join(", "));
     loop {
         let msg = ha::next(&mut ws).await?;
-        let data = &msg["event"]["variables"]["trigger"];
-        let Some(camera) = trigger(data) else {
-            continue;
-        };
-        if active.get(camera).is_some_and(|task| !task.is_finished()) {
-            continue;
+        for (camera, event) in seen.update(&msg["event"]) {
+            let _ = cameras[camera].send(event);
         }
-        println!("Triggered by {}", data["entity_id"]);
-        active.insert(
-            camera,
-            tokio::spawn(async move {
-                if let Err(e) = capture(camera).await {
-                    eprintln!("{camera} failed: {e}");
-                }
-            }),
-        );
     }
 }
 
@@ -220,16 +202,35 @@ async fn listen() -> Result<()> {
             if let Err(e) = maintain() {
                 eprintln!("cleanup: {e}");
             }
-            tokio::time::sleep(Duration::from_secs(3600)).await;
+            sleep(Duration::from_secs(3600)).await;
         }
     });
-    let mut active = Active::new();
-    loop {
-        if let Err(e) = stream_events(&mut active).await {
-            eprintln!("listener disconnected: {e}");
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut recorders = JoinSet::new();
+    let mut cameras = Cameras::new();
+    for camera in CAMERAS {
+        let (tx, rx) = unbounded_channel();
+        cameras.insert(camera, tx);
+        recorders.spawn(supervise::supervise(camera, rx));
     }
+    let mut seen = Seen::default();
+    let events = async {
+        loop {
+            if let Err(e) = stream_events(&cameras, &mut seen).await {
+                eprintln!("listener disconnected: {e}");
+            }
+            sleep(Duration::from_secs(2)).await;
+        }
+    };
+    tokio::select! {
+        _ = events => {}
+        _ = terminated() => {}
+    }
+    // Closing the channels ends the clips. Docker allows ten seconds.
+    drop(cameras);
+    timeout(Duration::from_secs(8), recorders.join_all())
+        .await
+        .context("recordings did not finish")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -238,26 +239,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn event_filters() {
-        for (entity, camera) in EVENTS
-            .into_iter()
-            .zip(["front_door", "front_door", "garage"])
-        {
-            let mut event = json!({"entity_id":entity,"from_state":{"state":"unknown"},"to_state":{"state":Utc::now().to_rfc3339()}});
-            assert_eq!(trigger(&event), Some(camera));
-            event["from_state"] = event["to_state"].clone();
-            assert_eq!(trigger(&event), None);
-            event["from_state"] = Value::Null;
-            assert_eq!(trigger(&event), None);
-            event["from_state"] = json!({"state":"unavailable"});
-            assert_eq!(trigger(&event), None);
-            event["from_state"] = json!({"state":"unknown"});
-            for offset in [-120, 60] {
-                event["to_state"]["state"] =
-                    json!((Utc::now() + chrono::Duration::seconds(offset)).to_rfc3339());
-                assert_eq!(trigger(&event), None);
-            }
-        }
+    fn only_new_events_trigger() {
+        let mut seen = Seen::default();
+        let at = |offset| (Utc::now() + chrono::Duration::seconds(offset)).to_rfc3339();
+        let motion = "event.front_door_motion";
+        // Subscribing reports every entity as it is now.
+        let old = at(-120);
+        let snapshot = json!({"a":{
+            motion:{"s":old}, "event.front_door_ding":{"s":"unknown"}, "event.garage_motion":{"s":at(-3)}}});
+        assert_eq!(seen.update(&snapshot), [("garage", Event::Motion)]);
+        assert!(seen.update(&snapshot).is_empty());
+        let change = |entity: &str, state: &str| json!({"c":{entity:{"+":{"s":state}}}});
+        assert!(seen.update(&change(motion, "unavailable")).is_empty());
+        assert!(seen.update(&change(motion, &old)).is_empty());
+        assert!(seen.update(&change(motion, &at(60))).is_empty());
+        let now = at(0);
+        assert_eq!(
+            seen.update(&change(motion, &now)),
+            [("front_door", Event::Motion)]
+        );
+        assert!(seen.update(&change(motion, "unavailable")).is_empty());
+        assert!(seen.update(&change(motion, &now)).is_empty());
+        assert_eq!(
+            seen.update(&change("event.front_door_ding", &now)),
+            [("front_door", Event::Doorbell)]
+        );
+        assert!(seen.update(&change("light.porch", &now)).is_empty());
+        assert!(
+            seen.update(&json!({"c":{motion:{"+":{"a":{}}}}}))
+                .is_empty()
+        );
+        assert!(seen.update(&Value::Null).is_empty());
     }
 
     #[test]

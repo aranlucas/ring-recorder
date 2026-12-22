@@ -1,16 +1,28 @@
-use crate::{Event, env, ha};
+use crate::{Event, env, ha, picture};
 use anyhow::{Context, Result};
+use futures_util::future::join_all;
 use serde_json::{Value, json};
-use std::path::Path;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use std::{fs, path::Path};
+use tokio::{
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    task::{JoinSet, spawn_blocking},
+};
 
-/// What happens while one incident is recorded.
+/// What happens while one incident is recorded. Clips go by their path in the
+/// clips folder without extension, such as `garage/2026-01-31_12-00-00`.
 pub enum News {
     Event(Event),
-    /// A still of the clip that is being recorded, by its name without extension.
-    Picture(String),
+    /// The clip has its first keyframe, saved next to it as `STILL`.
+    Started(String),
+    /// The clip is saved. Its `STILLS` are there too if it gets a description.
     Saved(String),
 }
+
+/// Keyframes that the recorder leaves for us to draw.
+pub const STILL: &str = "still";
+pub const STILLS: &str = "stills";
+/// The picture a description is based on. It is only there meanwhile.
+pub const FRAMES: &str = "frames.jpg";
 
 // The phone apps refuse larger videos.
 const LARGEST_VIDEO: u64 = 50_000_000;
@@ -38,70 +50,117 @@ pub fn start(camera: &'static str) -> UnboundedSender<News> {
     tx
 }
 
+/// The latest clip of the incident, as far as it is known.
+struct Clip {
+    name: String,
+    /// `image` or `video`, and its extension.
+    attachment: Option<(&'static str, &'static str)>,
+    description: Option<String>,
+}
+
+struct Target {
+    service: String,
+    /// The most important event this phone has made a sound for.
+    alerted: Option<Event>,
+    shown: Value,
+}
+
 async fn report(camera: &'static str, mut news: UnboundedReceiver<News>) {
     let tag = format!("ring-{camera}-{}", chrono::Utc::now().timestamp());
+    let mut targets: Vec<_> = env("NOTIFY", "")
+        .split(',')
+        .map(|target| Target {
+            service: target.trim().trim_start_matches("notify.").to_owned(),
+            alerted: None,
+            shown: Value::Null,
+        })
+        .collect();
     let mut event = Event::Motion;
-    let mut picture = None;
-    let mut said = String::new();
-    while let Some(item) = news.recv().await {
-        let mut message = format!("{event:?}");
-        let mut video = None;
-        match item {
-            News::Event(new) => {
+    let mut clip: Option<Clip> = None;
+    let mut descriptions = JoinSet::new();
+    let mut open = true;
+    while open || !descriptions.is_empty() {
+        tokio::select! {
+            item = news.recv(), if open => match item {
                 // A doorbell press says more than the motion around it.
-                if event == Event::Motion {
-                    event = new;
+                Some(News::Event(new)) => event = event.max(new),
+                Some(News::Started(name)) => {
+                    let drawn = draw(&name, STILL, "jpg").await;
+                    if let Err(e) = &drawn {
+                        eprintln!("{camera} has no picture: {e:#}");
+                    }
+                    let attachment = drawn.is_ok().then_some(("image", "jpg"));
+                    clip = Some(Clip { name, attachment, description: None });
                 }
-                message = format!("{event:?}");
-            }
-            News::Picture(name) => picture = Some(name),
-            News::Saved(name) => {
-                if describes() {
-                    match describe(&name).await {
-                        Ok(text) => message = format!("{event:?}: {text}"),
-                        Err(e) => eprintln!("{camera} has no description: {e:#}"),
+                Some(News::Saved(name)) => {
+                    let video = file(&name, "mp4").metadata();
+                    if let Some(clip) = clip.as_mut().filter(|c| c.name == name)
+                        && video.is_ok_and(|m| m.len() <= LARGEST_VIDEO)
+                    {
+                        clip.attachment = Some(("video", "mp4"));
+                    }
+                    if describes() {
+                        descriptions.spawn(async { (describe(&name).await, name) });
                     }
                 }
-                let path = crate::root().join(&name).with_extension("mp4");
-                video = path
-                    .metadata()
-                    .is_ok_and(|m| m.len() <= LARGEST_VIDEO)
-                    .then(|| name.clone());
-                picture = Some(name);
-            }
+                None => open = false,
+            },
+            Some(done) = descriptions.join_next() => match done {
+                Ok((Ok(text), name)) => {
+                    if let Some(clip) = clip.as_mut().filter(|c| c.name == name) {
+                        clip.description = Some(text);
+                    }
+                }
+                Ok((Err(e), _)) => eprintln!("{camera} has no description: {e:#}"),
+                Err(e) => eprintln!("{camera} has no description: {e}"),
+            },
         }
-        // Wait for something to show, and say each thing once.
-        let Some(name) = &picture else { continue };
-        if video.is_none() && said == message {
-            continue;
+        // Wait for something to show, unless nothing is coming.
+        if clip.is_some() || !open {
+            let content = content(camera, &tag, event, clip.as_ref());
+            join_all(targets.iter_mut().map(|t| t.show(event, &content))).await;
         }
-        let quiet = said.starts_with(&format!("{event:?}"));
-        send(camera, &tag, &message, name, video.as_deref(), quiet).await;
-        said = message;
-    }
-    if said.is_empty() {
-        let message = format!("{event:?}, but Live View did not open");
-        send(camera, &tag, &message, "", None, false).await;
     }
 }
 
-async fn send(camera: &str, tag: &str, text: &str, name: &str, video: Option<&str>, quiet: bool) {
-    let mut data = json!({"tag":tag,"group":"ring","alert_once":quiet});
-    if quiet {
-        data["push"] = json!({"interruption-level":"passive"});
-    }
-    if let Some(name) = video {
-        data["video"] = format!("/media/{}/{name}.mp4", media()).into();
-    } else if !name.is_empty() {
-        data["image"] = format!("/media/{}/{name}.jpg", media()).into();
-    }
+fn content(camera: &str, tag: &str, event: Event, clip: Option<&Clip>) -> Value {
     let mut title = camera.replace('_', " ");
     title[..1].make_ascii_uppercase();
-    let message = json!({"title":title,"message":text,"data":data});
-    for target in env("NOTIFY", "").split(',') {
-        let service = target.trim().trim_start_matches("notify.");
-        if let Err(e) = ha::call("notify", service, message.clone(), false).await {
-            eprintln!("{camera} could not notify {service}: {e:#}");
+    // A tap opens the media browser. iOS calls that url and Android clickAction.
+    let mut data =
+        json!({"tag":tag,"group":"ring","url":"/media-browser","clickAction":"/media-browser"});
+    let message = match clip {
+        None => format!("{event:?}, but Live View did not open"),
+        Some(clip) => {
+            if let Some((kind, extension)) = clip.attachment {
+                data[kind] = format!("/media/{}/{}.{extension}", media(), clip.name).into();
+            }
+            match &clip.description {
+                Some(text) => format!("{event:?}: {text}"),
+                None => format!("{event:?}"),
+            }
+        }
+    };
+    json!({"title":title,"message":message,"data":data})
+}
+
+impl Target {
+    /// Makes a sound once per kind of event. Everything else updates quietly.
+    async fn show(&mut self, event: Event, content: &Value) {
+        if self.shown == *content {
+            return;
+        }
+        let mut message = content.clone();
+        if self.alerted >= Some(event) {
+            message["data"]["alert_once"] = true.into();
+            message["data"]["push"] = json!({"interruption-level":"passive"});
+        }
+        match ha::call("notify", &self.service, message, false).await {
+            Ok(_) => {
+                self.alerted = self.alerted.max(Some(event));
+                self.shown = content.clone();
+            }
+            Err(e) => eprintln!("could not notify {}: {e:#}", self.service),
         }
     }
 }
@@ -111,8 +170,24 @@ fn media() -> String {
     env("HA_MEDIA", "local/Ring")
 }
 
+fn file(name: &str, extension: &str) -> std::path::PathBuf {
+    crate::root().join(name).with_extension(extension)
+}
+
+/// Turns the keyframes the recorder left into a picture.
+async fn draw(name: &str, stills: &str, picture: &str) -> Result<()> {
+    let (stills, picture) = (file(name, stills), file(name, picture));
+    spawn_blocking(move || {
+        let keyframes = fs::read(&stills)?;
+        fs::remove_file(&stills)?;
+        Ok(fs::write(picture, picture::jpeg(&keyframes)?)?)
+    })
+    .await?
+}
+
 async fn describe(name: &str) -> Result<String> {
-    let path = format!("{}/{name}.jpg", media());
+    draw(name, STILLS, FRAMES).await?;
+    let path = format!("{}/{name}.{FRAMES}", media());
     let request = json!({
         "task_name": "Ring clip",
         "entity_id": env("DESCRIBE_WITH", ""),
@@ -122,9 +197,9 @@ async fn describe(name: &str) -> Result<String> {
             "media_content_type": "image/jpeg",
         }],
     });
-    let reply = ha::call("ai_task", "generate_data", request, true).await?;
-    let text = one_line(&reply["response"]["data"]).context("empty reply")?;
-    Ok(text)
+    let reply = ha::call("ai_task", "generate_data", request, true).await;
+    let _ = fs::remove_file(file(name, FRAMES));
+    one_line(&reply?["response"]["data"]).context("empty reply")
 }
 
 fn one_line(reply: &Value) -> Option<String> {
@@ -133,7 +208,7 @@ fn one_line(reply: &Value) -> Option<String> {
     Some(line.chars().take(160).collect())
 }
 
-/// Turns a clip's path into the name the messages use, such as `garage/2026-…`.
+/// Turns a clip's path into the name that `News` uses.
 pub fn name(path: &Path) -> Option<String> {
     let path = path.strip_prefix(crate::root()).ok()?.with_extension("");
     Some(path.to_str()?.to_owned())

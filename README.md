@@ -17,9 +17,9 @@ Run it with camera names, such as `ring-recorder front_door garage`, to record o
 Set `NOTIFY` to get one notification per event that updates in place:
 
 1. A picture as soon as Live View opens.
-2. The playable clip when it is saved. This update is silent.
+2. The clip when it is saved. This update is silent. iPhones play it in the notification, and Android shows frames of it. Clips over 50 MB keep the picture.
 
-A doorbell press during a motion clip alerts again. If Live View never opens, the notification says so.
+A doorbell press during a motion clip alerts again. If Live View never opens, the notification says so. A tap opens Home Assistant's media browser.
 
 Set `DESCRIBE_WITH` as well to have a Home Assistant [AI Task](https://www.home-assistant.io/integrations/ai_task/) entity describe the clip, such as "A courier leaves a box at the door." It gets up to three frames of the clip side by side in one picture. **Those frames go to whichever provider the entity uses.**
 

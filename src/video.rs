@@ -71,13 +71,14 @@ pub struct Clip {
     preroll: VecDeque<(i64, Packet)>,
     broken: bool,
     /// Kept for pictures, evenly spread over the clip.
-    keyframes: Option<Vec<Vec<u8>>>,
+    keyframes: Vec<Vec<u8>>,
+    most: usize,
     skip: usize,
     seen: usize,
 }
 
 impl Clip {
-    pub fn new(file: File, pictures: bool) -> Self {
+    pub fn new(file: File, stills: usize) -> Self {
         let mut codec = H264Packet::default();
         codec.is_avc = true;
         Self {
@@ -92,7 +93,8 @@ impl Clip {
             audio: Clock::new(AUDIO_RATE),
             preroll: VecDeque::new(),
             broken: true,
-            keyframes: pictures.then(Vec::new),
+            keyframes: vec![],
+            most: stills,
             skip: 1,
             seen: 0,
         }
@@ -137,8 +139,10 @@ impl Clip {
             // SampleBuilder's own durations are zero where sequence numbers wrap.
             let time = self.video.time(frame.packet_timestamp);
             self.movie.as_mut().unwrap().video(time, key, &frame.data)?;
-            if key {
-                self.keep(&frame.data);
+            if key && self.most > 0 {
+                let sets = [&self.headers.sps, &self.headers.pps]
+                    .map(|h| [&(h.len() as u32).to_be_bytes(), h.as_slice()].concat());
+                self.keep([&sets[0], &sets[1], &frame.data[..]].concat());
             }
             wrote = true;
         }
@@ -162,18 +166,15 @@ impl Clip {
         Ok(())
     }
 
-    fn keep(&mut self, keyframe: &[u8]) {
-        let Some(kept) = &mut self.keyframes else {
-            return;
-        };
+    fn keep(&mut self, keyframe: Vec<u8>) {
         if self.seen.is_multiple_of(self.skip) {
-            kept.push(keyframe.to_vec());
+            self.keyframes.push(keyframe);
         }
         self.seen += 1;
         // Long clips keep every second one, then every fourth, and so on.
-        if kept.len() > 16 {
+        if self.keyframes.len() > self.most {
             let mut n = 0;
-            kept.retain(|_| {
+            self.keyframes.retain(|_| {
                 n += 1;
                 n % 2 == 1
             });
@@ -181,17 +182,14 @@ impl Clip {
         }
     }
 
-    /// The parameter sets and up to `count` keyframes from start to end.
-    pub fn stills(&self, count: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
-        let headers = [&self.headers.sps, &self.headers.pps]
-            .map(|h| [&(h.len() as u32).to_be_bytes(), h.as_slice()].concat())
-            .concat();
-        let kept = self.keyframes.as_deref().unwrap_or_default();
-        let count = count.min(kept.len());
-        let stills = (0..count)
-            .map(|i| kept[i * (kept.len() - 1) / (count - 1).max(1)].clone())
-            .collect();
-        (headers, stills)
+    /// Up to `count` keyframes from start to end, each after its parameter sets.
+    pub fn stills(&self, count: usize) -> Vec<u8> {
+        let count = count.min(self.keyframes.len());
+        let last = self.keyframes.len().saturating_sub(1);
+        (0..count)
+            .flat_map(|i| &self.keyframes[i * last / (count - 1).max(1)])
+            .copied()
+            .collect()
     }
 
     /// The picture stays wrong until the next keyframe.
@@ -261,7 +259,7 @@ pub mod tests {
 
     #[test]
     fn keeps_sound_when_timestamps_wrap_before_the_keyframe() {
-        let mut clip = Clip::new(scratch("epoch"), false);
+        let mut clip = Clip::new(scratch("epoch"), 0);
         let footage = nals();
         let nals: [&[u8]; 6] = [
             &[0x41, 1, 1, 1],
@@ -292,7 +290,7 @@ pub mod tests {
 
     /// Pushes four seconds of video, one packet per NAL unit, less `lost` frames.
     fn play(name: &str, sequence: u16, lost: std::ops::Range<u32>) -> (Clip, Vec<bool>) {
-        let mut clip = Clip::new(scratch(name), true);
+        let mut clip = Clip::new(scratch(name), 0);
         let (mut frame, mut broken) = (0, vec![]);
         for (sent, nal) in nals().into_iter().enumerate() {
             let marker = matches!(nal[0] & 31, 1 | 5);
@@ -327,11 +325,11 @@ pub mod tests {
 
     #[test]
     fn stills_span_a_long_clip() {
-        let mut clip = Clip::new(scratch("stills"), true);
-        (0..100).for_each(|n| clip.keep(&[n]));
-        let (_, stills) = clip.stills(3);
+        let mut clip = Clip::new(scratch("stills"), 16);
+        (0..100).for_each(|n| clip.keep(vec![n]));
+        let stills = clip.stills(3);
         assert_eq!(stills.len(), 3);
-        assert!(stills[0] == [0] && (40..60).contains(&stills[1][0]) && stills[2][0] > 85);
-        assert!(clip.keyframes.unwrap().len() <= 16);
+        assert!(stills[0] == 0 && (40..60).contains(&stills[1]) && stills[2] > 85);
+        assert!(clip.keyframes.len() <= 16);
     }
 }

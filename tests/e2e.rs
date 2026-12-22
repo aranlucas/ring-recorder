@@ -46,6 +46,10 @@ struct Camera {
     linger: Duration,
     /// Send no keyframe until the recorder asks for one.
     keyframe_on_request: bool,
+    /// How long the AI Task takes to describe a clip.
+    think: Duration,
+    /// Fail this many notifications before delivering one.
+    undelivered: usize,
 }
 
 struct Home {
@@ -158,12 +162,15 @@ impl Home {
                         let path = self.dir.join("clips").join(path.unwrap());
                         call["picture"] = json!(jpeg_size(&fs::read(path).unwrap()));
                         ok["result"] = json!({"response":{"data":"A courier leaves a box.\n"}});
+                        sleep(self.camera.think).await;
                     } else if let Some(image) = request["service_data"]["data"]["image"].as_str() {
                         let path = image.strip_prefix("/media/local/Ring/").unwrap();
                         let picture = fs::read(self.dir.join("clips").join(path)).unwrap();
                         call["picture"] = json!(jpeg_size(&picture));
                     }
-                    self.calls.lock().unwrap().push(call);
+                    let mut calls = self.calls.lock().unwrap();
+                    ok["success"] = (calls.len() >= self.camera.undelivered).into();
+                    calls.push(call);
                     out.send(ok).unwrap();
                 }
                 other => panic!("unexpected request {other}"),
@@ -604,28 +611,86 @@ async fn one_notification_follows_the_clip() {
     assert!(home.files("mp4").is_empty(), "the picture came too late");
     home.ring(DING);
     until("the doorbell", || calls().len() == 2).await;
-    until("the clip", || calls().len() == 4).await;
+    until("the description", || calls().len() == 5).await;
     let clip = home.files("mp4")[0].clone();
     let stem = clip.file_stem().unwrap().to_str().unwrap().to_owned();
-    let calls = calls();
-    let sent: Vec<_> = [0, 1, 3].map(|i| calls[i]["service_data"].clone()).into();
+    let (asked, sent): (Vec<_>, Vec<_>) =
+        calls().into_iter().partition(|c| c["domain"] == "ai_task");
+    let sent = sent.iter().map(|c| &c["service_data"]).collect::<Vec<_>>();
     assert!(sent.iter().all(|s| s["title"] == "Front door"));
-    assert!(
-        sent.iter()
-            .all(|s| s["data"]["tag"] == sent[0]["data"]["tag"])
-    );
-    assert_eq!(calls[0]["service"], "mobile_app_phone");
-    assert_eq!(sent[0]["message"], "Motion");
-    assert_eq!(calls[0]["picture"], json!([320, 180]));
+    let tag = &sent[0]["data"]["tag"];
+    assert!(sent.iter().all(|s| s["data"]["tag"] == *tag));
+    assert_eq!(calls()[0]["service"], "mobile_app_phone");
+    assert_eq!(calls()[0]["picture"], json!([320, 180]));
+    assert_eq!(asked[0]["service_data"]["entity_id"], "ai_task.vision");
+    assert_eq!(asked[0]["picture"], json!([960, 180]));
+    let messages: Vec<_> = sent
+        .iter()
+        .map(|s| s["message"].as_str().unwrap())
+        .collect();
+    let described = "Doorbell: A courier leaves a box.";
+    assert_eq!(messages, ["Motion", "Doorbell", "Doorbell", described]);
     // A doorbell press alerts again. The finished clip does not.
-    assert_eq!(sent[1]["message"], "Doorbell");
-    assert!(sent[1]["data"]["push"].is_null());
-    assert_eq!(calls[2]["service_data"]["entity_id"], "ai_task.vision");
-    assert_eq!(calls[2]["picture"], json!([960, 180]));
-    assert_eq!(sent[2]["message"], "Doorbell: A courier leaves a box.");
-    assert_eq!(sent[2]["data"]["push"]["interruption-level"], "passive");
+    let quiet = sent
+        .iter()
+        .map(|s| s["data"]["push"]["interruption-level"] == "passive");
+    assert_eq!(quiet.collect::<Vec<_>>(), [false, false, true, true]);
     let video = format!("/media/local/Ring/front_door/{stem}.mp4");
-    assert_eq!(sent[2]["data"]["video"], video);
+    assert!(sent[2..].iter().all(|s| s["data"]["video"] == video));
+    // Only the picture stays with the clip.
+    let dir = clip.parent().unwrap();
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 2, "left files behind");
+    assert!(clip.with_extension("jpg").exists());
+}
+
+#[tokio::test]
+async fn a_slow_description_does_not_hold_up_a_doorbell() {
+    let camera = Camera {
+        think: Duration::from_secs(8),
+        ..Default::default()
+    };
+    let home = Home::start("slow", camera).await;
+    let mut command = home.command();
+    command
+        .env("CLIP_SECONDS", "12")
+        .env("NOTIFY", "mobile_app_phone")
+        .env("DESCRIBE_WITH", "ai_task.vision");
+    let _recorder = command.spawn().unwrap();
+    home.subscribed().await;
+    home.ring(MOTION);
+    home.recording().await;
+    sleep(Duration::from_millis(1000)).await;
+    // The first part is saved and being described while the rest is recorded.
+    home.hangup.send(()).unwrap();
+    home.clips(1).await;
+    until("the listener", || home.offers.load(SeqCst) == 2).await;
+    home.subscribed().await;
+    home.ring(DING);
+    let started = Instant::now();
+    let sent = |message: &str| {
+        let calls = home.calls.lock().unwrap();
+        let mut data = calls.iter().map(|c| &c["service_data"]);
+        data.any(|d| d["message"] == message)
+    };
+    until("the doorbell", || sent("Doorbell")).await;
+    assert!(started.elapsed() < Duration::from_secs(2), "held up");
+    assert!(!sent("Motion: A courier leaves a box."), "tested too late");
+}
+
+#[tokio::test]
+async fn an_alert_that_failed_is_not_followed_by_a_quiet_one() {
+    let camera = Camera {
+        undelivered: 1,
+        ..Default::default()
+    };
+    let home = Home::start("undelivered", camera).await;
+    let mut command = home.command();
+    let _recorder = command.env("NOTIFY", "mobile_app_phone").spawn().unwrap();
+    home.subscribed().await;
+    home.ring(MOTION);
+    until("the clip", || home.calls.lock().unwrap().len() == 2).await;
+    let sent = home.calls.lock().unwrap()[1]["service_data"].clone();
+    assert!(sent["data"]["video"].is_string() && sent["data"]["push"].is_null());
 }
 
 #[tokio::test]

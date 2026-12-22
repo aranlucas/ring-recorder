@@ -1,12 +1,15 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use jpeg_encoder::{ColorType, Encoder};
-use rust_h264::{decoder::OrderedDecoder, nal::parse_avcc};
+use rust_h264::{
+    decoder::OrderedDecoder,
+    nal::{NalUnitType, parse_avcc},
+};
 
 const LONGEST_SIDE: usize = 960;
 
-/// Decodes keyframes and draws them side by side, oldest first.
-pub fn jpeg(headers: &[u8], keyframes: &[&[u8]]) -> Result<Vec<u8>> {
-    let (pixels, width, height) = pixels(headers, keyframes)?;
+/// Decodes keyframes, each after its parameter sets, and draws them side by side.
+pub fn jpeg(keyframes: &[u8]) -> Result<Vec<u8>> {
+    let (pixels, width, height) = pixels(keyframes)?;
     let mut out = vec![];
     Encoder::new(&mut out, 80).encode(
         &pixels,
@@ -17,24 +20,23 @@ pub fn jpeg(headers: &[u8], keyframes: &[&[u8]]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn pixels(headers: &[u8], keyframes: &[&[u8]]) -> Result<(Vec<u8>, usize, usize)> {
+fn pixels(keyframes: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
+    let mut frames = vec![];
+    let mut decoder = OrderedDecoder::new();
+    for nal in parse_avcc(keyframes, 4) {
+        // The keyframes are not neighbors, so each gets a decoder of its own.
+        if nal.nal_unit_type == NalUnitType::Sps {
+            frames.extend(decoder.flush());
+            decoder = OrderedDecoder::new();
+        }
+        let decoded = decoder.decode_nal(&nal);
+        frames.extend(decoded.map_err(|e| anyhow::anyhow!("{e:?}"))?);
+    }
+    frames.extend(decoder.flush());
+    ensure!(!frames.is_empty(), "no picture in the keyframes");
     let mut width = 0;
     let mut rows: Vec<Vec<u8>> = vec![];
-    for keyframe in keyframes {
-        let mut decoder = OrderedDecoder::new();
-        let mut frame = None;
-        for nal in parse_avcc(headers, 4)
-            .iter()
-            .chain(&parse_avcc(keyframe, 4))
-        {
-            let frames = decoder
-                .decode_nal(nal)
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            frame = frame.or(frames.into_iter().next());
-        }
-        let frame = frame
-            .or_else(|| decoder.flush().into_iter().next())
-            .context("no picture in the keyframe")?;
+    for frame in frames {
         ensure!(frame.bit_depth == 8, "unsupported bit depth");
         let (w, h) = (frame.width as usize, frame.height as usize);
         let chroma = frame.chroma_width() as usize;
@@ -83,8 +85,8 @@ fn draws_what_the_camera_saw() {
         nals.iter().flat_map(nal).collect()
     };
     let keyframe = nals.iter().position(|n| n[0] & 31 == 5).unwrap();
-    let (headers, keyframe) = (avcc(&nals[..2]), avcc(&nals[keyframe..=keyframe]));
-    let (pixels, width, height) = pixels(&headers, &[&keyframe, &keyframe]).unwrap();
+    let still = [avcc(&nals[..2]), avcc(&nals[keyframe..=keyframe])].concat();
+    let (pixels, width, height) = pixels(&[still.clone(), still].concat()).unwrap();
     assert_eq!((width, height), (640, 180));
     for (x, color) in bars {
         for x in [x, x + 320] {

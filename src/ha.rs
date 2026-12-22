@@ -75,7 +75,8 @@ pub async fn subscribe(ws: &mut Socket) -> Result<()> {
     Ok(())
 }
 
-/// Calls a Home Assistant action and returns its result.
+/// Calls a Home Assistant action and returns its result. One that responds may
+/// take a while to think.
 pub async fn call(domain: &str, service: &str, data: Value, respond: bool) -> Result<Value> {
     let request = json!({"id":1,"type":"call_service","domain":domain,"service":service,
         "service_data":data,"return_response":respond});
@@ -84,7 +85,8 @@ pub async fn call(domain: &str, service: &str, data: Value, respond: bool) -> Re
         send(&mut ws, request).await?;
         Ok(next(&mut ws).await?["result"].take())
     };
-    timeout(Duration::from_secs(45), call).await?
+    let limit = Duration::from_secs(if respond { 45 } else { 10 });
+    timeout(limit, call).await?
 }
 
 pub async fn signal(pc: &RTCPeerConnection, camera: &str) -> Result<()> {

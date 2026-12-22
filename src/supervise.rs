@@ -1,7 +1,7 @@
 use crate::{
     Event, maintain,
     notify::{self, News},
-    record::{PICTURE, RECORDING, SAVED},
+    record::{RECORDING, SAVED, STARTED},
     seconds,
 };
 use anyhow::{Context, Result};
@@ -68,8 +68,8 @@ async fn cover(
                         end.get_or_insert_with(|| (Instant::now() + clip).min(cap));
                     }
                     Some(line) => {
-                        if let Some(name) = line.strip_prefix(PICTURE) {
-                            let _ = news.send(News::Picture(name.to_owned()));
+                        if let Some(name) = line.strip_prefix(STARTED) {
+                            let _ = news.send(News::Started(name.to_owned()));
                         } else if let Some(name) = line.strip_prefix(SAVED) {
                             let _ = news.send(News::Saved(name.to_owned()));
                         }
@@ -78,16 +78,16 @@ async fn cover(
                 },
                 event = events.recv(), if open => match event {
                     Some(event) if hold.is_some() => {
-                        extended = Some(event);
+                        extended = extended.max(Some(event));
                         let _ = news.send(News::Event(event));
                         // Before the first keyframe there is nothing to extend yet.
                         end = end.map(|_| (Instant::now() + clip).min(cap));
                         // Whoever rang gets a full clip, even at the end of a long one.
                         if event == Event::Doorbell && end == Some(cap) {
-                            uncovered = extended;
+                            uncovered = Some(event);
                         }
                     }
-                    Some(event) => uncovered = Some(event),
+                    Some(event) => uncovered = uncovered.max(Some(event)),
                     None => {
                         open = false;
                         hold = None;
@@ -112,7 +112,7 @@ async fn cover(
                 sleep(*pause).await;
             }
             // An event may have come while this recorder was already failing.
-            _ => return Ok(uncovered.or(extended)),
+            _ => return Ok(uncovered.max(extended)),
         }
     }
     Ok(None)

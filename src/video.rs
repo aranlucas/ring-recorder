@@ -70,10 +70,14 @@ pub struct Clip {
     audio: Clock,
     preroll: VecDeque<(i64, Packet)>,
     broken: bool,
+    /// Kept for pictures, evenly spread over the clip.
+    keyframes: Option<Vec<Vec<u8>>>,
+    skip: usize,
+    seen: usize,
 }
 
 impl Clip {
-    pub fn new(file: File) -> Self {
+    pub fn new(file: File, pictures: bool) -> Self {
         let mut codec = H264Packet::default();
         codec.is_avc = true;
         Self {
@@ -88,6 +92,9 @@ impl Clip {
             audio: Clock::new(AUDIO_RATE),
             preroll: VecDeque::new(),
             broken: true,
+            keyframes: pictures.then(Vec::new),
+            skip: 1,
+            seen: 0,
         }
     }
 
@@ -130,6 +137,9 @@ impl Clip {
             // SampleBuilder's own durations are zero where sequence numbers wrap.
             let time = self.video.time(frame.packet_timestamp);
             self.movie.as_mut().unwrap().video(time, key, &frame.data)?;
+            if key {
+                self.keep(&frame.data);
+            }
             wrote = true;
         }
         Ok(wrote)
@@ -150,6 +160,38 @@ impl Clip {
             self.preroll.pop_front();
         }
         Ok(())
+    }
+
+    fn keep(&mut self, keyframe: &[u8]) {
+        let Some(kept) = &mut self.keyframes else {
+            return;
+        };
+        if self.seen.is_multiple_of(self.skip) {
+            kept.push(keyframe.to_vec());
+        }
+        self.seen += 1;
+        // Long clips keep every second one, then every fourth, and so on.
+        if kept.len() > 16 {
+            let mut n = 0;
+            kept.retain(|_| {
+                n += 1;
+                n % 2 == 1
+            });
+            self.skip *= 2;
+        }
+    }
+
+    /// The parameter sets and up to `count` keyframes from start to end.
+    pub fn stills(&self, count: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let headers = [&self.headers.sps, &self.headers.pps]
+            .map(|h| [&(h.len() as u32).to_be_bytes(), h.as_slice()].concat())
+            .concat();
+        let kept = self.keyframes.as_deref().unwrap_or_default();
+        let count = count.min(kept.len());
+        let stills = (0..count)
+            .map(|i| kept[i * (kept.len() - 1) / (count - 1).max(1)].clone())
+            .collect();
+        (headers, stills)
     }
 
     /// The picture stays wrong until the next keyframe.
@@ -176,7 +218,7 @@ fn keyframes_and_invalid_lengths() {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use webrtc::rtp::header::Header;
 
@@ -189,7 +231,7 @@ mod tests {
     }
 
     /// The footage's NAL units. It starts with both parameter sets.
-    fn nals() -> Vec<&'static [u8]> {
+    pub fn nals() -> Vec<&'static [u8]> {
         let data: &[u8] = include_bytes!("../tests/camera.h264");
         let starts: Vec<_> = (0..data.len() - 3)
             .filter(|&i| data[i..i + 3] == [0, 0, 1])
@@ -219,7 +261,7 @@ mod tests {
 
     #[test]
     fn keeps_sound_when_timestamps_wrap_before_the_keyframe() {
-        let mut clip = Clip::new(scratch("epoch"));
+        let mut clip = Clip::new(scratch("epoch"), false);
         let footage = nals();
         let nals: [&[u8]; 6] = [
             &[0x41, 1, 1, 1],
@@ -250,7 +292,7 @@ mod tests {
 
     /// Pushes four seconds of video, one packet per NAL unit, less `lost` frames.
     fn play(name: &str, sequence: u16, lost: std::ops::Range<u32>) -> (Clip, Vec<bool>) {
-        let mut clip = Clip::new(scratch(name));
+        let mut clip = Clip::new(scratch(name), true);
         let (mut frame, mut broken) = (0, vec![]);
         for (sent, nal) in nals().into_iter().enumerate() {
             let marker = matches!(nal[0] & 31, 1 | 5);
@@ -281,5 +323,15 @@ mod tests {
         let first = broken.iter().skip(1).position(|b| *b).unwrap() + 1;
         assert!((12..30).contains(&first), "noticed at {first}");
         assert!(broken[32..].iter().all(|b| !b));
+    }
+
+    #[test]
+    fn stills_span_a_long_clip() {
+        let mut clip = Clip::new(scratch("stills"), true);
+        (0..100).for_each(|n| clip.keep(&[n]));
+        let (_, stills) = clip.stills(3);
+        assert_eq!(stills.len(), 3);
+        assert!(stills[0] == [0] && (40..60).contains(&stills[1][0]) && stills[2][0] > 85);
+        assert!(clip.keyframes.unwrap().len() <= 16);
     }
 }

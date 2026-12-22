@@ -1,5 +1,5 @@
 use crate::{
-    ha, seconds, terminated,
+    ha, notify, picture, seconds, terminated,
     video::{Clip, Media},
 };
 use anyhow::{Context, Result, bail};
@@ -37,6 +37,10 @@ use webrtc::{
 
 /// Printed by a supervised recorder once it has a keyframe.
 pub const RECORDING: &str = "recording";
+/// Followed by the clip's name, once there is a picture of it.
+pub const PICTURE: &str = "picture ";
+/// Followed by the clip's name.
+pub const SAVED: &str = "saved ";
 const FIRST_KEYFRAME: Duration = Duration::from_secs(25);
 const STALL: Duration = Duration::from_secs(8);
 // Home Assistant ends Live View with the session, so what is left is a tail.
@@ -134,6 +138,7 @@ async fn fill(
     camera: &str,
     clip: &mut Clip,
     supervised: bool,
+    path: &Path,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(1024);
     pc.on_track(Box::new(move |track, receiver, _| {
@@ -180,8 +185,15 @@ async fn fill(
         }
         if waiting && clip.started() {
             if supervised {
-                // The supervisor may be gone when everything is shutting down.
-                let _ = writeln!(std::io::stdout(), "{RECORDING}");
+                say(RECORDING);
+                let (headers, stills) = clip.stills(1);
+                let path = path.to_owned();
+                // Decoding would hold up the packets that keep arriving.
+                std::thread::spawn(move || {
+                    if !stills.is_empty() && draw(&path, &headers, &stills) {
+                        tell(PICTURE, &path);
+                    }
+                });
             } else {
                 end = Some(Instant::now() + seconds("CLIP_SECONDS", 60)?);
             }
@@ -194,6 +206,30 @@ async fn fill(
             asked = Some(Instant::now());
             request_keyframe(pc, ssrc).await;
         }
+    }
+}
+
+/// Saves a picture next to the clip.
+fn draw(path: &Path, headers: &[u8], stills: &[Vec<u8>]) -> bool {
+    let stills: Vec<_> = stills.iter().map(Vec::as_slice).collect();
+    let part = path.with_extension("jpg.part");
+    let drawn = picture::jpeg(headers, &stills)
+        .and_then(|jpeg| Ok(fs::write(&part, jpeg)?))
+        .and_then(|_| Ok(fs::rename(&part, path.with_extension("jpg"))?));
+    if let Err(e) = &drawn {
+        eprintln!("no picture: {e:#}");
+    }
+    drawn.is_ok()
+}
+
+/// Tells the supervisor, which may be gone when everything is shutting down.
+fn say(line: &str) {
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+fn tell(what: &str, path: &Path) {
+    if let Some(name) = notify::name(path) {
+        say(&format!("{what}{name}"));
     }
 }
 
@@ -236,15 +272,16 @@ fn reserve(dir: &Path) -> Result<(PathBuf, File)> {
 pub async fn record(camera: &str, supervised: bool) -> Result<()> {
     let (path, file) = reserve(&crate::root().join(camera))?;
     let part = path.with_extension("part");
-    let mut clip = Clip::new(file);
+    let mut clip = Clip::new(file, supervised && notify::enabled());
     let result = async {
         let pc = connect().await?;
         eprintln!("{camera} opening Live View");
-        let result = fill(&pc, camera, &mut clip, supervised).await;
+        let result = fill(&pc, camera, &mut clip, supervised, &path).await;
         Ok::<_, anyhow::Error>((pc, result))
     }
     .await;
     // Save before closing the connection, which can hang when the network is gone.
+    let (headers, stills) = clip.stills(3);
     let saved = clip
         .finish()
         .and_then(|_| Ok(fs::rename(&part, &path)?))
@@ -254,6 +291,13 @@ pub async fn record(camera: &str, supervised: bool) -> Result<()> {
     }
     let (pc, result) = result?;
     let _ = timeout(Duration::from_secs(2), pc.close()).await;
+    if saved.is_ok() && supervised {
+        // One picture that shows the whole clip, for the description.
+        if notify::describes() && stills.len() > 1 {
+            draw(&path, &headers, &stills);
+        }
+        tell(SAVED, &path);
+    }
     result.and(saved)
 }
 

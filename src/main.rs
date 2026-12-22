@@ -1,6 +1,8 @@
 mod clock;
 mod ha;
 mod mp4;
+mod notify;
+mod picture;
 mod record;
 mod supervise;
 mod video;
@@ -156,6 +158,10 @@ fn cleanup(root: &Path, limit: u64) -> Result<()> {
                 .as_secs();
             match path.extension().and_then(|s| s.to_str()) {
                 Some("part") if age > 3600 => fs::remove_file(path)?,
+                // A clip's picture goes with it.
+                Some("jpg") if age > 3600 && !path.with_extension("mp4").exists() => {
+                    fs::remove_file(path)?
+                }
                 Some("mp4") => clips.push((age, path, info.len())),
                 _ => {}
             }
@@ -290,8 +296,11 @@ mod tests {
         let other = create("garage/snapshot.jpg", 31 * 86400)?;
         let stale = create("garage/2026-01-04_00-00-00.part", 3700)?;
         let active = create("garage/2026-01-05_00-00-00.part", 0)?;
+        let orphan = create("garage/2026-01-06_00-00-00.jpg", 3700)?;
+        let picture = create("garage/2026-01-03_00-00-00.jpg", 3700)?;
         cleanup(&root, 100)?;
         assert!(!expired.exists() && !stale.exists() && old.exists());
+        assert!(!orphan.exists() && picture.exists());
         cleanup(&root, 4)?;
         assert!(!old.exists() && recent.exists() && active.exists() && other.exists());
         fs::remove_dir_all(root)?;

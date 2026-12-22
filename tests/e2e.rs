@@ -56,6 +56,8 @@ struct Home {
     hangup: broadcast::Sender<()>,
     offline: AtomicBool,
     offers: AtomicUsize,
+    /// Actions the recorder called, with the size of the picture they point at.
+    calls: Mutex<Vec<Value>>,
     camera: Camera,
 }
 
@@ -73,6 +75,7 @@ impl Home {
             hangup: broadcast::channel(16).0,
             offline: AtomicBool::new(false),
             offers: AtomicUsize::new(0),
+            calls: Mutex::default(),
             camera,
         });
         let server = home.clone();
@@ -145,6 +148,24 @@ impl Home {
                     let sdp = request["offer"].as_str().unwrap().to_owned();
                     session = Some(live_view(self.camera, sdp, id, out.clone()).await);
                 }
+                "call_service" => {
+                    let mut call = request.clone();
+                    let mut ok = ok;
+                    if request["domain"] == "ai_task" {
+                        let id = &request["service_data"]["attachments"][0]["media_content_id"];
+                        let path = id.as_str().unwrap();
+                        let path = path.strip_prefix("media-source://media_source/local/Ring/");
+                        let path = self.dir.join("clips").join(path.unwrap());
+                        call["picture"] = json!(jpeg_size(&fs::read(path).unwrap()));
+                        ok["result"] = json!({"response":{"data":"A courier leaves a box.\n"}});
+                    } else if let Some(image) = request["service_data"]["data"]["image"].as_str() {
+                        let path = image.strip_prefix("/media/local/Ring/").unwrap();
+                        let picture = fs::read(self.dir.join("clips").join(path)).unwrap();
+                        call["picture"] = json!(jpeg_size(&picture));
+                    }
+                    self.calls.lock().unwrap().push(call);
+                    out.send(ok).unwrap();
+                }
                 other => panic!("unexpected request {other}"),
             }
             let _ = &session;
@@ -209,6 +230,13 @@ impl Drop for Home {
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
+}
+
+/// Width and height, from the frame header.
+fn jpeg_size(jpeg: &[u8]) -> (u16, u16) {
+    let at = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+    let read = |i: usize| u16::from_be_bytes([jpeg[at + i], jpeg[at + i + 1]]);
+    (read(7), read(5))
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
@@ -559,4 +587,63 @@ async fn an_event_while_the_last_try_fails_is_recorded() {
     until("the last try", || home.offers.load(SeqCst) == 3).await;
     home.ring(DING);
     home.clips(1).await;
+}
+
+#[tokio::test]
+async fn one_notification_follows_the_clip() {
+    let home = Home::start("notify", Camera::default()).await;
+    let mut command = home.command();
+    command
+        .env("NOTIFY", "notify.mobile_app_phone")
+        .env("DESCRIBE_WITH", "ai_task.vision");
+    let _recorder = command.spawn().unwrap();
+    home.subscribed().await;
+    home.ring(MOTION);
+    let calls = || home.calls.lock().unwrap().clone();
+    until("the picture", || calls().len() == 1).await;
+    assert!(home.files("mp4").is_empty(), "the picture came too late");
+    home.ring(DING);
+    until("the doorbell", || calls().len() == 2).await;
+    until("the clip", || calls().len() == 4).await;
+    let clip = home.files("mp4")[0].clone();
+    let stem = clip.file_stem().unwrap().to_str().unwrap().to_owned();
+    let calls = calls();
+    let sent: Vec<_> = [0, 1, 3].map(|i| calls[i]["service_data"].clone()).into();
+    assert!(sent.iter().all(|s| s["title"] == "Front door"));
+    assert!(
+        sent.iter()
+            .all(|s| s["data"]["tag"] == sent[0]["data"]["tag"])
+    );
+    assert_eq!(calls[0]["service"], "mobile_app_phone");
+    assert_eq!(sent[0]["message"], "Motion");
+    assert_eq!(calls[0]["picture"], json!([320, 180]));
+    // A doorbell press alerts again. The finished clip does not.
+    assert_eq!(sent[1]["message"], "Doorbell");
+    assert!(sent[1]["data"]["push"].is_null());
+    assert_eq!(calls[2]["service_data"]["entity_id"], "ai_task.vision");
+    assert_eq!(calls[2]["picture"], json!([960, 180]));
+    assert_eq!(sent[2]["message"], "Doorbell: A courier leaves a box.");
+    assert_eq!(sent[2]["data"]["push"]["interruption-level"], "passive");
+    let video = format!("/media/local/Ring/front_door/{stem}.mp4");
+    assert_eq!(sent[2]["data"]["video"], video);
+}
+
+#[tokio::test]
+async fn says_when_live_view_did_not_open() {
+    let camera = Camera {
+        refuse: 3,
+        ..Default::default()
+    };
+    let home = Home::start("unopened", camera).await;
+    let mut command = home.command();
+    let _recorder = command.env("NOTIFY", "mobile_app_phone").spawn().unwrap();
+    home.subscribed().await;
+    home.ring(DING);
+    until("the notification", || {
+        !home.calls.lock().unwrap().is_empty()
+    })
+    .await;
+    let message = home.calls.lock().unwrap()[0]["service_data"]["message"].clone();
+    assert_eq!(message, "Doorbell, but Live View did not open");
+    assert_eq!(home.offers.load(SeqCst), 3);
 }

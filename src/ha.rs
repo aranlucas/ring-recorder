@@ -6,7 +6,10 @@ use tokio::{
     time::{Duration, timeout},
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
-use webrtc::peer_connection::{RTCPeerConnection, sdp::session_description::RTCSessionDescription};
+use webrtc::{
+    ice_transport::ice_candidate::RTCIceCandidateInit,
+    peer_connection::{RTCPeerConnection, sdp::session_description::RTCSessionDescription},
+};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const WAIT: Duration = Duration::from_secs(10);
@@ -43,9 +46,13 @@ pub async fn next(ws: &mut Socket) -> Result<Value> {
 }
 
 pub async fn socket() -> Result<Socket> {
-    let (mut ws, _) = timeout(WAIT, connect_async("ws://127.0.0.1:8123/api/websocket")).await??;
+    let (mut ws, _) = timeout(
+        WAIT,
+        connect_async(crate::env("HA_URL", "ws://127.0.0.1:8123/api/websocket")),
+    )
+    .await??;
     timeout(WAIT, next(&mut ws)).await??;
-    let token = std::fs::read_to_string("/run/ha-token")?;
+    let token = std::fs::read_to_string(crate::env("HA_TOKEN_FILE", "/run/ha-token"))?;
     send(&mut ws, json!({"type":"auth","access_token":token.trim()})).await?;
     ensure!(
         timeout(WAIT, next(&mut ws)).await??["type"] == "auth_ok",
@@ -55,7 +62,12 @@ pub async fn socket() -> Result<Socket> {
 }
 
 pub async fn subscribe(ws: &mut Socket) -> Result<()> {
-    send(ws,json!({"id":1,"type":"subscribe_trigger","trigger":{"platform":"state","entity_id":super::EVENTS}})).await?;
+    // The reply starts with the current states, then every change after them.
+    send(
+        ws,
+        json!({"id":1,"type":"subscribe_entities","entity_ids":super::EVENTS}),
+    )
+    .await?;
     ensure!(
         timeout(WAIT, next(ws)).await??["success"] == true,
         "subscription failed"
@@ -71,6 +83,8 @@ pub async fn signal(pc: &RTCPeerConnection, camera: &str) -> Result<()> {
     gathering.recv().await;
     let sdp = pc.local_description().await.context("no local SDP")?.sdp;
     send(&mut ws,json!({"id":1,"type":"camera/webrtc/offer","entity_id":format!("camera.{camera}_live_view"),"offer":sdp})).await?;
+    let mut answered = false;
+    let mut early = vec![];
     loop {
         let msg = next(&mut ws).await?;
         let event = &msg["event"];
@@ -79,22 +93,28 @@ pub async fn signal(pc: &RTCPeerConnection, camera: &str) -> Result<()> {
                 let answer = event["answer"].as_str().context("missing SDP")?;
                 pc.set_remote_description(RTCSessionDescription::answer(answer.to_owned())?)
                     .await?;
+                answered = true;
             }
             Some("candidate") => {
                 let c = &event["candidate"];
                 if let Some(candidate) = c["candidate"].as_str().filter(|s| !s.is_empty()) {
-                    pc.add_ice_candidate(
-                        webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
-                            candidate: candidate.into(),
-                            sdp_mline_index: Some(c["sdpMLineIndex"].as_u64().unwrap_or(0) as u16),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
+                    early.push(RTCIceCandidateInit {
+                        candidate: candidate.into(),
+                        sdp_mline_index: Some(c["sdpMLineIndex"].as_u64().unwrap_or(0) as u16),
+                        ..Default::default()
+                    });
                 }
             }
             Some("error") => bail!("camera error: {}", event["code"]),
             _ => {}
+        }
+        // Candidates are refused until the answer is set.
+        if answered {
+            for candidate in early.drain(..) {
+                if let Err(e) = pc.add_ice_candidate(candidate).await {
+                    eprintln!("skipped a candidate: {e}");
+                }
+            }
         }
     }
 }

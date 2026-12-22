@@ -9,17 +9,13 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
-
 jobs:
-  docker:
+  build:
     # Native arm64. Under QEMU this build took 30-40 minutes.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
@@ -32,9 +28,25 @@ jobs:
           context: .
           target: test
           cache-from: type=gha
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          cache-from: type=gha
           cache-to: type=gha,mode=max
-      - if: env.PUBLISH == 'true'
-        uses: docker/login-action@v4
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -47,12 +59,11 @@ jobs:
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=sha
-      - name: Build image
-        uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/arm64
-          push: ${{ env.PUBLISH == 'true' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

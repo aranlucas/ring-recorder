@@ -12,6 +12,7 @@ COPY src ./src
 RUN touch src/main.rs
 
 FROM source AS test
+COPY tests ./tests
 RUN cargo test --locked --release
 
 FROM source AS builder

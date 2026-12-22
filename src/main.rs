@@ -1,6 +1,8 @@
 mod clock;
 mod ha;
 mod mp4;
+mod notify;
+mod picture;
 mod record;
 mod supervise;
 mod video;
@@ -77,7 +79,8 @@ async fn main() -> Result<()> {
     results.into_iter().collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// In order of importance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Event {
     Motion,
     Doorbell,
@@ -142,10 +145,13 @@ fn cleanup(root: &Path, limit: u64) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
+            let name = entry.file_name();
+            let Some((stamp, kind)) = name.to_str().and_then(|n| n.split_once('.')) else {
+                continue;
+            };
             if !entry.file_type()?.is_file()
-                || !path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
-                    s.len() == 19 && NaiveDateTime::parse_from_str(s, STAMP).is_ok()
-                })
+                || stamp.len() != 19
+                || NaiveDateTime::parse_from_str(stamp, STAMP).is_err()
             {
                 continue;
             }
@@ -154,9 +160,17 @@ fn cleanup(root: &Path, limit: u64) -> Result<()> {
                 .duration_since(info.modified()?)
                 .unwrap_or_default()
                 .as_secs();
-            match path.extension().and_then(|s| s.to_str()) {
-                Some("part") if age > 3600 => fs::remove_file(path)?,
-                Some("mp4") => clips.push((age, path, info.len())),
+            match kind {
+                "part" | notify::STILL | notify::STILLS | notify::FRAMES if age > 3600 => {
+                    fs::remove_file(path)?
+                }
+                "jpg" if age > 3600 && !path.with_extension("mp4").exists() => {
+                    fs::remove_file(path)?
+                }
+                "mp4" => {
+                    let picture = path.with_extension("jpg").metadata().map_or(0, |m| m.len());
+                    clips.push((age, path, info.len() + picture));
+                }
                 _ => {}
             }
         }
@@ -167,7 +181,9 @@ fn cleanup(root: &Path, limit: u64) -> Result<()> {
         if age <= 30 * 86400 && total <= limit {
             break;
         }
-        fs::remove_file(path)?;
+        fs::remove_file(&path)?;
+        // A clip's picture goes with it.
+        let _ = fs::remove_file(path.with_extension("jpg"));
         total -= size;
     }
     Ok(())
@@ -290,9 +306,16 @@ mod tests {
         let other = create("garage/snapshot.jpg", 31 * 86400)?;
         let stale = create("garage/2026-01-04_00-00-00.part", 3700)?;
         let active = create("garage/2026-01-05_00-00-00.part", 0)?;
+        let orphan = create("garage/2026-01-06_00-00-00.jpg", 3700)?;
+        let frames = create("garage/2026-01-03_00-00-00.frames.jpg", 3700)?;
+        let picture = create("garage/2026-01-03_00-00-00.jpg", 3700)?;
+        let expired_picture = create("garage/2026-01-01_00-00-00.jpg", 0)?;
         cleanup(&root, 100)?;
+        assert!(!expired_picture.exists() && !frames.exists());
         assert!(!expired.exists() && !stale.exists() && old.exists());
-        cleanup(&root, 4)?;
+        assert!(!orphan.exists() && picture.exists());
+        // The recent clip and its picture.
+        cleanup(&root, 8)?;
         assert!(!old.exists() && recent.exists() && active.exists() && other.exists());
         fs::remove_dir_all(root)?;
         Ok(())

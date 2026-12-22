@@ -1,4 +1,9 @@
-use crate::{Event, maintain, record::RECORDING, seconds};
+use crate::{
+    Event, maintain,
+    notify::{self, News},
+    record::{RECORDING, SAVED, STARTED},
+    seconds,
+};
 use anyhow::{Context, Result};
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -15,23 +20,26 @@ const WORTH_REOPENING: Duration = Duration::from_secs(1);
 /// Records one camera's events until `events` closes. This is the only owner of
 /// the recorder process and its deadline, so no event can fall between clips.
 pub async fn supervise(camera: &'static str, mut events: UnboundedReceiver<Event>) {
-    while events.recv().await.is_some() {
-        loop {
-            match cover(camera, &mut events).await {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => {
-                    eprintln!("{camera} failed: {e:#}");
-                    break;
-                }
-            }
+    while let Some(event) = events.recv().await {
+        let mut next = Some(event);
+        while let Some(event) = next {
+            next = cover(camera, event, &mut events).await.unwrap_or_else(|e| {
+                eprintln!("{camera} failed: {e:#}");
+                None
+            });
         }
     }
 }
 
 /// Records from an event until a clip's length after the last one. Returns
-/// whether a later event still needs a recording of its own.
-async fn cover(camera: &str, events: &mut UnboundedReceiver<Event>) -> Result<bool> {
+/// a later event that still needs a recording of its own.
+async fn cover(
+    camera: &'static str,
+    event: Event,
+    events: &mut UnboundedReceiver<Event>,
+) -> Result<Option<Event>> {
+    let news = notify::start(camera);
+    let _ = news.send(News::Event(event));
     let clip = seconds("CLIP_SECONDS", 60)?;
     // Constant motion must not drain a battery camera in one go.
     let cap = Instant::now() + seconds("MAX_CLIP_SECONDS", 180)?;
@@ -51,26 +59,35 @@ async fn cover(camera: &str, events: &mut UnboundedReceiver<Event>) -> Result<bo
         let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).lines();
         let mut open = true;
         // Events this recorder can still cover, and ones it cannot.
-        let mut extended = false;
-        let mut uncovered = false;
+        let mut extended = None;
+        let mut uncovered = None;
         loop {
             tokio::select! {
                 line = lines.next_line() => match line? {
                     Some(line) if line == RECORDING => {
                         end.get_or_insert_with(|| (Instant::now() + clip).min(cap));
                     }
-                    Some(_) => {}
+                    Some(line) => {
+                        if let Some(name) = line.strip_prefix(STARTED) {
+                            let _ = news.send(News::Started(name.to_owned()));
+                        } else if let Some(name) = line.strip_prefix(SAVED) {
+                            let _ = news.send(News::Saved(name.to_owned()));
+                        }
+                    }
                     None => break,
                 },
                 event = events.recv(), if open => match event {
                     Some(event) if hold.is_some() => {
-                        extended = true;
+                        extended = extended.max(Some(event));
+                        let _ = news.send(News::Event(event));
                         // Before the first keyframe there is nothing to extend yet.
                         end = end.map(|_| (Instant::now() + clip).min(cap));
                         // Whoever rang gets a full clip, even at the end of a long one.
-                        uncovered |= event == Event::Doorbell && end == Some(cap);
+                        if event == Event::Doorbell && end == Some(cap) {
+                            uncovered = Some(event);
+                        }
                     }
-                    Some(_) => uncovered = true,
+                    Some(event) => uncovered = uncovered.max(Some(event)),
                     None => {
                         open = false;
                         hold = None;
@@ -86,7 +103,7 @@ async fn cover(camera: &str, events: &mut UnboundedReceiver<Event>) -> Result<bo
         // It ran to the end we chose.
         if hold.is_none() {
             maintain()?;
-            return Ok(uncovered && open);
+            return Ok(uncovered.filter(|_| open));
         }
         let left = end.unwrap_or(cap).saturating_duration_since(Instant::now());
         match retries.next() {
@@ -95,8 +112,8 @@ async fn cover(camera: &str, events: &mut UnboundedReceiver<Event>) -> Result<bo
                 sleep(*pause).await;
             }
             // An event may have come while this recorder was already failing.
-            _ => return Ok(uncovered || extended),
+            _ => return Ok(uncovered.max(extended)),
         }
     }
-    Ok(false)
+    Ok(None)
 }

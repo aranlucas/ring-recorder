@@ -4,7 +4,7 @@ Rust recorder for Ring cameras. It watches Ring motion and doorbell events over 
 
 ## Recording
 
-- A clip runs until 60 seconds after the last event, up to 3 minutes. A doorbell press late in a motion clip extends it.
+- A clip runs until 60 seconds after the last event, up to 3 minutes. A doorbell press late in a motion clip extends it, and one at the 3-minute limit gets its own clip.
 - When Home Assistant or Ring drops the stream, the recorder saves what it has and reopens Live View for the time that is left, at most twice.
 - An event that happens while Home Assistant is unreachable is recorded if the connection is back within 30 seconds.
 - `docker stop` ends and saves the clips in progress.

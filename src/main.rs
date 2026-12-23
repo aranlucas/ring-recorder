@@ -134,6 +134,14 @@ impl Seen {
     }
 }
 
+/// A file that another recorder or the notifier removed meanwhile is not an error.
+fn present<T>(result: std::io::Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        result => Ok(Some(result?)),
+    }
+}
+
 fn cleanup(root: &Path, limit: u64) -> Result<()> {
     let now = SystemTime::now();
     let mut clips = Vec::new();
@@ -143,29 +151,36 @@ fn cleanup(root: &Path, limit: u64) -> Result<()> {
             continue;
         }
         for entry in fs::read_dir(dir)? {
-            let entry = entry?;
+            let Some(entry) = present(entry)? else {
+                continue;
+            };
             let path = entry.path();
             let name = entry.file_name();
             let Some((stamp, kind)) = name.to_str().and_then(|n| n.split_once('.')) else {
                 continue;
             };
-            if !entry.file_type()?.is_file()
+            let Some(file_type) = present(entry.file_type())? else {
+                continue;
+            };
+            if !file_type.is_file()
                 || stamp.len() != 19
                 || NaiveDateTime::parse_from_str(stamp, STAMP).is_err()
             {
                 continue;
             }
-            let info = entry.metadata()?;
+            let Some(info) = present(entry.metadata())? else {
+                continue;
+            };
             let age = now
                 .duration_since(info.modified()?)
                 .unwrap_or_default()
                 .as_secs();
             match kind {
                 "part" | notify::STILL | notify::STILLS | notify::FRAMES if age > 3600 => {
-                    fs::remove_file(path)?
+                    present(fs::remove_file(path))?;
                 }
                 "jpg" if age > 3600 && !path.with_extension("mp4").exists() => {
-                    fs::remove_file(path)?
+                    present(fs::remove_file(path))?;
                 }
                 "mp4" => {
                     let picture = path.with_extension("jpg").metadata().map_or(0, |m| m.len());
@@ -181,7 +196,7 @@ fn cleanup(root: &Path, limit: u64) -> Result<()> {
         if age <= 30 * 86400 && total <= limit {
             break;
         }
-        fs::remove_file(&path)?;
+        present(fs::remove_file(&path))?;
         // A clip's picture goes with it.
         let _ = fs::remove_file(path.with_extension("jpg"));
         total -= size;
@@ -190,7 +205,10 @@ fn cleanup(root: &Path, limit: u64) -> Result<()> {
 }
 
 fn maintain() -> Result<()> {
-    cleanup(&root(), 5_000_000_000)?;
+    // Only a full disk may stop a recording, not a clip that could not be tidied.
+    if let Err(e) = cleanup(&root(), 5_000_000_000) {
+        eprintln!("cleanup: {e:#}");
+    }
     ensure!(
         fs2::available_space(root())? >= 2_000_000_000,
         "less than 2 GB free"
@@ -286,6 +304,17 @@ mod tests {
                 .is_empty()
         );
         assert!(seen.update(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn a_vanished_file_is_skipped() -> Result<()> {
+        let missing = std::env::temp_dir().join(format!("ring-gone-{}", std::process::id()));
+        assert!(present(fs::metadata(&missing))?.is_none());
+        let not_a_folder = std::env::temp_dir().join(format!("ring-file-{}", std::process::id()));
+        fs::write(&not_a_folder, b"x")?;
+        assert!(present(fs::read_dir(&not_a_folder)).is_err());
+        fs::remove_file(not_a_folder)?;
+        Ok(())
     }
 
     #[test]

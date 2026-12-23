@@ -597,6 +597,17 @@ async fn an_event_while_the_last_try_fails_is_recorded() {
 }
 
 #[tokio::test]
+async fn a_cleanup_failure_does_not_stop_a_recording() {
+    let home = Home::start("cleanup", Camera::default()).await;
+    // Listing this camera's folder fails, so every cleanup does.
+    fs::write(home.dir.join("clips/garage"), "not a folder").unwrap();
+    let _recorder = home.recorder();
+    home.subscribed().await;
+    home.ring(MOTION);
+    home.clips(1).await;
+}
+
+#[tokio::test]
 async fn one_notification_follows_the_clip() {
     let home = Home::start("notify", Camera::default()).await;
     let mut command = home.command();

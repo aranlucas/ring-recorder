@@ -3,7 +3,6 @@ name: Build and push image
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -45,16 +44,40 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  release-please:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    concurrency: release-please
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
   publish:
     needs: build
+    # main and sha tags from main. A manual run on a v* tag retries that release's image.
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     permissions:
       contents: read
       packages: write
-    steps:
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+    steps: &publish
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG || github.sha }}
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -66,9 +89,10 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=sha
+            type=ref,event=branch,enable=${{ env.RELEASE_TAG == '' }}
+            type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }},enable=${{ env.RELEASE_TAG != '' }}
+            type=semver,pattern=v{{version}},value=${{ env.RELEASE_TAG }},enable=${{ env.RELEASE_TAG != '' }}
+            type=sha,enable=${{ env.RELEASE_TAG == '' }}
       - uses: docker/build-push-action@v7
         with:
           context: .
@@ -77,3 +101,16 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
+
+  # Tags made with GITHUB_TOKEN start no workflows, so the release image is built here.
+  release-image:
+    needs: [build, release-please]
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+    steps: *publish

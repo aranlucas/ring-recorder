@@ -45,10 +45,12 @@ Set `DESCRIBE_WITH` as well to have a Home Assistant [AI Task](https://www.home-
 ## Build
 
 ```sh
-cargo test
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 docker buildx build --platform linux/arm64 -t ring-recorder .
 ```
 
-`tests/e2e.rs` runs the recorder against a fake Home Assistant with a real WebRTC camera, so it needs no hardware. Every pull request runs it and builds the image. `main` and `v*` tags also publish the image.
+`tests/e2e.rs` runs the recorder against a fake Home Assistant with a real WebRTC camera, so it needs no hardware. Every pull request runs the three checks above and builds the image. `main` and `v*` tags also publish the image.
 
 Docker Compose configuration lives in the `aranlucas/homelab` repo (`hosts/mac-mini/homeassistant/compose.yaml`).

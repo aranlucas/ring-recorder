@@ -130,8 +130,9 @@ impl Home {
             let ok = json!({"id":id,"type":"result","success":true,"result":null});
             match request["type"].as_str().unwrap() {
                 "auth" => {
-                    assert_eq!(request["access_token"], "secret");
-                    out.send(json!({"type":"auth_ok"})).unwrap();
+                    let good = request["access_token"] == "secret";
+                    out.send(json!({"type": if good { "auth_ok" } else { "auth_invalid" }}))
+                        .unwrap();
                 }
                 "subscribe_entities" => {
                     out.send(ok).unwrap();
@@ -605,6 +606,38 @@ async fn a_cleanup_failure_does_not_stop_a_recording() {
     home.subscribed().await;
     home.ring(MOTION);
     home.clips(1).await;
+}
+
+#[tokio::test]
+async fn health_passes_when_home_assistant_accepts_the_token() {
+    let home = Home::start("health-ok", Camera::default()).await;
+    let status = home.command().arg("--health").status().await.unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn health_fails_with_a_rejected_token() {
+    let home = Home::start("health-token", Camera::default()).await;
+    fs::write(home.dir.join("token"), "wrong\n").unwrap();
+    let status = home.command().arg("--health").status().await.unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+#[tokio::test]
+async fn health_fails_when_home_assistant_is_down() {
+    let home = Home::start("health-down", Camera::default()).await;
+    // A port that was just free and has no listener.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/api/websocket", closed.local_addr().unwrap());
+    drop(closed);
+    let status = home
+        .command()
+        .env("HA_URL", url)
+        .arg("--health")
+        .status()
+        .await
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
 }
 
 #[tokio::test]

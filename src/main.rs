@@ -61,6 +61,12 @@ async fn terminated() {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut cameras = std::env::args().skip(1).collect::<Vec<_>>();
+    if cameras == ["--health"] {
+        // For a container health check: exit 0 only if Home Assistant accepts the token.
+        ha::socket().await?;
+        println!("Home Assistant accepted the token");
+        return Ok(());
+    }
     let supervised = cameras.first().is_some_and(|a| a == "--supervised");
     if supervised {
         cameras.remove(0);

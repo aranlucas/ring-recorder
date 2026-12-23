@@ -42,13 +42,21 @@ Set `DESCRIBE_WITH` as well to have a Home Assistant [AI Task](https://www.home-
 | `DESCRIBE_WITH` | None. For example `ai_task.home`. |
 | `HA_MEDIA` | `local/Ring`, the clips folder in Home Assistant's media browser |
 
+## Health check
+
+`ring-recorder --health` connects to Home Assistant at `HA_URL` with the token from `HA_TOKEN_FILE`. It exits 0 if Home Assistant accepts the token and 1 otherwise, within about 10 seconds. The image has no shell, so use it as an exec-form check, such as `["/recorder", "--health"]`.
+
+It does not prove that the running recorder is healthy. It opens its own connection, so it cannot tell whether the listener is connected, a recording is stuck, the clips folder is writable or the disk has room.
+
 ## Build
 
 ```sh
-cargo test
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 docker buildx build --platform linux/arm64 -t ring-recorder .
 ```
 
-`tests/e2e.rs` runs the recorder against a fake Home Assistant with a real WebRTC camera, so it needs no hardware. Every pull request runs it and builds the image. `main` and `v*` tags also publish the image.
+`tests/e2e.rs` runs the recorder against a fake Home Assistant with a real WebRTC camera, so it needs no hardware. Every pull request runs the three checks above and builds the image. `main` and `v*` tags also publish the image.
 
 Docker Compose configuration lives in the `aranlucas/homelab` repo (`hosts/mac-mini/homeassistant/compose.yaml`).

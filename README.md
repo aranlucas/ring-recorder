@@ -24,6 +24,10 @@ Use `ghcr.io/aranlucas/ring-recorder:v1.0.0` with host networking and two mounts
 
 The image has no shell, so use an exec-form health check: `["/recorder", "--health"]`. It only proves that Home Assistant accepts the token, not that the running recorder is connected or can write clips.
 
+## Develop
+
+`pnpm install`, then `pnpm dev` runs the recorder through `varlock run`. `.env.schema` declares the variables and loads their values from the `/ring-recorder` folder (`dev` environment) of our Infisical. It needs the `infisical-personal-dev` Keychain entry. Without it, set `NO_INFISICAL=true` and supply `HA_TOKEN` yourself. Put `HA_TOKEN` (a Home Assistant long-lived token) in that folder. `pnpm env:check` validates the setup. Extra arguments go to the recorder, for example `pnpm dev -- --health`.
+
 ## Build
 
 ```sh

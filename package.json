@@ -1,0 +1,12 @@
+{
+  "name": "ring-recorder-dev",
+  "private": true,
+  "scripts": {
+    "dev": "varlock run --inject vars -- ./scripts/dev.sh",
+    "env:check": "varlock load"
+  },
+  "devDependencies": {
+    "@varlock/infisical-plugin": "2.1.3",
+    "varlock": "1.26.0"
+  }
+}

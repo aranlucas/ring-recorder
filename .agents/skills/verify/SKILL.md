@@ -16,13 +16,12 @@ Run everything from the repository root in one zsh or bash shell. You need Rust,
 This builds a copy of your working tree, without ignored files and without any `.env*`, with a temporary home folder. The checkout stays untouched, and runs can go side by side. A cold build takes one to several minutes.
 
 ```sh
-REPO=$PWD; RUN=$(cd "$(mktemp -d)" && pwd -P); EVIDENCE=${VERIFY_EVIDENCE:-$(mktemp -d)}; COPY=$RUN/app APP= HOUSE= CHECKED=
-echo "run: $RUN evidence: $EVIDENCE"
+REPO=$PWD; RUN=$(mktemp -d) && RUN=$(cd "$RUN" && pwd -P) || RUN=; EVIDENCE=${VERIFY_EVIDENCE:-$(mktemp -d)}; COPY=$RUN/app APP= HOUSE= CHECKED=
+printf 'RUN=%q EVIDENCE=%q\n' "$RUN" "$EVIDENCE"
 ISO=(env -i PATH="$PATH" HOME="$RUN/home" TMPDIR="$RUN/tmp" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}")
 iso() { "${ISO[@]}" "$@" < /dev/null; }
-files() { (cd "$REPO" && comm -23 <(git ls-files -co --exclude-standard | sort -u) <(git ls-files -d | sort -u) | grep -vE '(^|/)\.env'); }
+files() { (cd "$REPO" && comm -23 <(git -c core.quotePath=false ls-files -co --exclude-standard | sort -u) <(git -c core.quotePath=false ls-files -d | sort -u) | grep -vE '(^|/)\.env'); }
 sums() { files | (cd "$REPO" && tr '\n' '\0' | xargs -0 shasum 2> /dev/null); }
-ours() { pgrep -f "^(${RUN:?}/|[^ ]*(cargo|rustc|npm|node) .*$RUN/)"; }
 until_ok() { local i; for i in $(seq 300); do "$@" > /dev/null 2>&1 && return; sleep 0.2; done; echo "FAILED: waited 60 s for: $*"; return 1; }
 start() {
   URL=$(cat "$RUN/url") && : > "$EVIDENCE/recorder.log" || return 1
@@ -32,7 +31,7 @@ start() {
 }
 launch() {
   [ -n "$RUN" ] && mkdir -p "$RUN/home" "$RUN/tmp" "$COPY" "$EVIDENCE/clips" && ln -s "$EVIDENCE/clips" "$RUN/clips" || return 1
-  SUMS=$(sums); files | tar -C "$REPO" -cf - -T - | tar -xf - -C "$COPY" || return 1
+  SUMS=$(sums); files | tar -C "$REPO" -cf "$RUN/copy.tar" -T - && tar -xf "$RUN/copy.tar" -C "$COPY" || return 1
   (cd "$COPY" && iso cargo test --locked --no-run --test e2e --message-format json --manifest-path "$COPY/Cargo.toml" > "$RUN/build.json" &&
     cp target/debug/ring-recorder "$RUN/" && cp "$(jq -r 'select(.target.name? == "e2e") | .executable' "$RUN/build.json")" "$RUN/stand-in" &&
     iso npm install --silent --prefix "$RUN/tools" @ffmpeg-installer/ffmpeg@1.1.0) > "$EVIDENCE/build.log" 2>&1 || return 1
@@ -67,10 +66,19 @@ Expect six lines, with `Home Assistant accepted the token` as the fifth. The che
 gate() { [ -n "$CHECKED" ] || { echo "STOP: Doctor has not passed" >&2; return 1; }; kill -0 "$HOUSE" && kill -0 "$APP"; }
 clips() { find "$EVIDENCE/clips" -type f | sort; }
 fresh() { find "$EVIDENCE/clips" -name '*.mp4' -newer "$RUN/mark" | sort; }
-mark() { gate && touch "$RUN/mark" && SEEN=$(grep -c . "$EVIDENCE/house.log"); }
+mark() { gate && touch "$RUN/mark" && SEEN=$(wc -l < "$EVIDENCE/house.log"); }
 obeyed() { [ "$(grep -c '"did"' "$EVIDENCE/house.log")" = "$(grep -c . "$RUN/commands")" ]; }
 house() { gate && echo "$1" >> "$RUN/commands" && until_ok obeyed; }
-ring() { mark && house "event.$1"; }
+idle() {
+  local i was quiet=0; gate || return 1
+  for i in $(seq 30); do
+    was=$(grep -c . "$EVIDENCE/house.log"); sleep 3
+    if find_part || [ "$was" != "$(grep -c . "$EVIDENCE/house.log")" ]; then quiet=0; continue; fi
+    quiet=$((quiet + 1)); [ $quiet = 5 ] || described || continue; return 0
+  done; echo "FAILED: the recorder did not become quiet"; return 1
+}
+described() { [ "$(grep -c '"domain":"ai_task"' "$EVIDENCE/house.log")" = "$(grep -c 'A courier leaves' "$EVIDENCE/house.log")" ]; }
+ring() { idle && mark && house "event.$1"; }
 recording() { gate && until_ok find_part; }
 find_part() { [ -n "$(find "$EVIDENCE/clips" -name '*.part' -size +0)" ]; }
 settled() { [ "$(fresh | grep -c .)" -ge "$1" ] && [ -z "$(find "$EVIDENCE/clips" -name '*.part' -newer "$RUN/mark")" ]; }
@@ -81,7 +89,7 @@ after() { tail -n +$((SEEN + 1)) "$EVIDENCE/house.log" | grep -F -- "$1"; }
 news() { gate && { [ -z "$1" ] || until_ok after "$1"; } && tail -n +$((SEEN + 1)) "$EVIDENCE/house.log" | grep '^{' | jq -c 'select(.type) | if .domain == "ai_task" then {asked: .service_data.entity_id, picture} else .service_data | {title, message, shows: (.data.video // .data.image), quiet: (.data.alert_once // false)} end'; }
 ```
 
-`ring` makes a camera event happen: `front_door_motion`, `front_door_ding` or `garage_motion`. `house` changes the stand-in: `hangup`, `offline`, `online`, `busy` or `ready`. `saved 1` waits for one clip since that event and plays all new ones to the end. `fresh` lists them. `news TEXT` waits for a message with that text, then prints all that the phone and the AI Task got since the last `ring`. Clips here end 10 seconds after the last event and after 20 in total, not 60 and 180. Any `FAILED:` line is a finding.
+`ring` waits until the recorder is quiet, so that nothing of an earlier event gets mixed in, and then makes a camera event happen: `front_door_motion`, `front_door_ding` or `garage_motion`. `house` changes the stand-in: `hangup`, `offline`, `online`, `busy` or `ready`. `saved 1` waits for one clip since that event and plays all new ones to the end. `fresh` lists them. `news TEXT` waits for a message with that text, then prints all that the phone and the AI Task got since the last `ring`. Clips here end 10 seconds after the last event and after 20 in total, not 60 and 180. Any `FAILED:` line is a finding.
 
 ## Drive
 
@@ -93,13 +101,16 @@ Clips, pictures and logs go in `$EVIDENCE`, outside the repository. Open every p
 
 ## Clean up
 
+Run this after every Launch, also a failed one. In a new shell, first paste the `RUN=` line that Launch printed.
+
 ```sh
+ours() { [ -n "$RUN" ] && { pgrep -f "^($RUN/|[^ ]*(cargo|rustc|npm|node) .*$RUN/)"; lsof -a -u "$(id -u)" -d cwd -Fpn 2> /dev/null | awk -v run="$RUN/" -v me=$$ '/^p/ { p = substr($0, 2) } /^n/ && index(substr($0, 2) "/", run) == 1 && p != me { print p }'; } | sort -u; }
 [ -d "${RUN:?}" ] && { ours | xargs kill 2> /dev/null; for i in $(seq 20); do [ -z "$(ours)" ] && break; sleep 0.5; done; ours | xargs kill -9 2> /dev/null; sleep 0.2; }
 if [ -z "$(ours)" ]; then rm -rf "${RUN:?}" && echo "all processes stopped"; else echo "STILL RUNNING:"; ours; fi; CHECKED=
 ls "$EVIDENCE"; echo "evidence: $EVIDENCE"; git --no-optional-locks status --short
 ```
 
-Expect `all processes stopped`. If something is `STILL RUNNING`, run the block again. It finds processes by the run's own unique folder, so it also works after a crash, after Ctrl-C, or in a new shell once you set `RUN` and define `ours`. Keep `$EVIDENCE`. The checkout must show only your own changes.
+Expect `all processes stopped`. If something is `STILL RUNNING`, run the block again. It finds processes by the run's own unique folder, so it also works after a crash or after Ctrl-C. Keep `$EVIDENCE`. The checkout must show only your own changes.
 
 ## Report
 

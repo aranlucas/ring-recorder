@@ -16,7 +16,7 @@ Run everything from the repository root in one zsh or bash shell. You need Rust,
 This builds a copy of your working tree, without ignored files and without any `.env*`, with a temporary home folder. The checkout stays untouched, and runs can go side by side. A cold build takes one to several minutes.
 
 ```sh
-REPO=$PWD; RUN=$(mktemp -d) && RUN=$(cd "$RUN" && pwd -P) || RUN=; EVIDENCE=${VERIFY_EVIDENCE:-$(mktemp -d)}; COPY=$RUN/app APP= HOUSE= CHECKED=
+REPO=$PWD; RUN=$(mktemp -d) && : > "$RUN/.verify-run" && RUN=$(cd "$RUN" && pwd -P) || RUN=; EVIDENCE=${VERIFY_EVIDENCE:-$(mktemp -d)}; COPY=$RUN/app APP= HOUSE= CHECKED=
 printf 'RUN=%q EVIDENCE=%q\n' "$RUN" "$EVIDENCE"
 ISO=(env -i PATH="$PATH" HOME="$RUN/home" TMPDIR="$RUN/tmp" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}")
 iso() { "${ISO[@]}" "$@" < /dev/null; }
@@ -106,7 +106,7 @@ Run this after every Launch, also a failed one. In a new shell, first paste the 
 ```sh
 ours() { [ -n "$RUN" ] && { pgrep -f "^($RUN/|[^ ]*(cargo|rustc|npm|node) .*$RUN/)"; lsof -a -u "$(id -u)" -d cwd -Fpn 2> /dev/null | awk -v run="$RUN/" -v me=$$ '/^p/ { p = substr($0, 2) } /^n/ && index(substr($0, 2) "/", run) == 1 && p != me { print p }'; } | sort -u; }
 [ -d "${RUN:?}" ] && { ours | xargs kill 2> /dev/null; for i in $(seq 20); do [ -z "$(ours)" ] && break; sleep 0.5; done; ours | xargs kill -9 2> /dev/null; sleep 0.2; }
-if [ -z "$(ours)" ]; then rm -rf "${RUN:?}" && echo "all processes stopped"; else echo "STILL RUNNING:"; ours; fi; CHECKED=
+if [ -z "$(ours)" ]; then [ -f "${RUN:?}/.verify-run" ] && rm -rf "$RUN" && echo "all processes stopped"; else echo "STILL RUNNING:"; ours; fi; CHECKED=
 ls "$EVIDENCE"; echo "evidence: $EVIDENCE"; git --no-optional-locks status --short
 ```
 

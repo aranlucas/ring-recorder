@@ -34,6 +34,7 @@ use webrtc::{
 
 const MOTION: &str = "event.front_door_motion";
 const DING: &str = "event.front_door_ding";
+const GARAGE: &str = "event.garage_motion";
 const FPS: u32 = 15;
 
 /// How the fake camera behaves. The default is a healthy one with sound.
@@ -59,6 +60,8 @@ struct Home {
     changes: broadcast::Sender<String>,
     hangup: broadcast::Sender<()>,
     offline: AtomicBool,
+    /// Refuse every offer.
+    busy: AtomicBool,
     offers: AtomicUsize,
     /// Actions the recorder called, with the size of the picture they point at.
     calls: Mutex<Vec<Value>>,
@@ -69,15 +72,24 @@ impl Home {
     async fn start(name: &str, camera: Camera) -> Arc<Self> {
         let dir = std::env::temp_dir().join(format!("ring-e2e-{name}-{}", std::process::id()));
         fs::create_dir_all(dir.join("clips")).unwrap();
+        Self::open(dir, camera).await
+    }
+
+    async fn open(dir: PathBuf, camera: Camera) -> Arc<Self> {
         fs::write(dir.join("token"), "secret\n").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let home = Arc::new(Self {
             url: format!("ws://{}/api/websocket", listener.local_addr().unwrap()),
             dir,
-            states: Mutex::new([MOTION, DING].map(|e| (e.into(), "unknown".into())).into()),
+            states: Mutex::new(
+                [MOTION, DING, GARAGE]
+                    .map(|e| (e.into(), "unknown".into()))
+                    .into(),
+            ),
             changes: broadcast::channel(16).0,
             hangup: broadcast::channel(16).0,
             offline: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
             offers: AtomicUsize::new(0),
             calls: Mutex::default(),
             camera,
@@ -146,7 +158,7 @@ impl Home {
                 "camera/webrtc/offer" => {
                     out.send(ok).unwrap();
                     let offers = self.offers.fetch_add(1, SeqCst);
-                    if offers < self.camera.refuse {
+                    if offers < self.camera.refuse || self.busy.load(SeqCst) {
                         out.send(json!({"id":id,"type":"event","event":{"type":"error","code":"busy","message":"camera busy"}})).unwrap();
                         continue;
                     }
@@ -234,9 +246,7 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        if std::env::var_os("KEEP_CLIPS").is_none() {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -755,4 +765,38 @@ async fn says_when_live_view_did_not_open() {
     let message = home.calls.lock().unwrap()[0]["service_data"]["message"].clone();
     assert_eq!(message, "Doorbell, but Live View did not open");
     assert_eq!(home.offers.load(SeqCst), 3);
+}
+
+/// Not a test: Home Assistant and its cameras, to run the recorder against by
+/// hand. The verify skill starts it with `STAND_IN` set to a folder that holds
+/// `clips`. It writes its address to `url` there, obeys each line added to
+/// `commands`, and prints what it did and every action the recorder called.
+#[tokio::test]
+#[ignore = "runs until it is stopped"]
+async fn stand_in() {
+    let dir = PathBuf::from(std::env::var_os("STAND_IN").expect("STAND_IN is not set"));
+    fs::write(dir.join("commands"), "").unwrap();
+    let home = Home::open(dir.clone(), Camera::default()).await;
+    fs::write(dir.join("url"), &home.url).unwrap();
+    let (mut obeyed, mut printed) = (0, 0);
+    loop {
+        let commands = fs::read_to_string(dir.join("commands")).unwrap();
+        for line in commands.lines().skip(obeyed) {
+            match line {
+                "hangup" => drop(home.hangup.send(())),
+                "offline" | "online" => home.offline.store(line == "offline", SeqCst),
+                "busy" | "ready" => home.busy.store(line == "busy", SeqCst),
+                MOTION | DING | GARAGE => home.ring(line),
+                other => panic!("unknown command {other}"),
+            }
+            println!("{}", json!({"did": line}));
+            obeyed += 1;
+        }
+        let calls = home.calls.lock().unwrap().clone();
+        for call in &calls[printed..] {
+            println!("{call}");
+        }
+        printed = calls.len();
+        sleep(Duration::from_millis(50)).await;
+    }
 }

@@ -609,6 +609,16 @@ async fn a_cleanup_failure_does_not_stop_a_recording() {
 }
 
 #[tokio::test]
+async fn a_missing_clips_folder_does_not_stop_a_recording() {
+    let home = Home::start("folder", Camera::default()).await;
+    fs::remove_dir(home.dir.join("clips")).unwrap();
+    let _recorder = home.recorder();
+    home.subscribed().await;
+    home.ring(MOTION);
+    home.clips(1).await;
+}
+
+#[tokio::test]
 async fn health_passes_when_home_assistant_accepts_the_token() {
     let home = Home::start("health-ok", Camera::default()).await;
     let status = home.command().arg("--health").status().await.unwrap();

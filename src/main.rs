@@ -211,6 +211,8 @@ fn cleanup(root: &Path, limit: u64) -> Result<()> {
 }
 
 fn maintain() -> Result<()> {
+    // A new setup has no clips folder yet, and measuring its free space needs one.
+    fs::create_dir_all(root())?;
     // Only a full disk may stop a recording, not a clip that could not be tidied.
     if let Err(e) = cleanup(&root(), 5_000_000_000) {
         eprintln!("cleanup: {e:#}");

@@ -31,8 +31,17 @@ const INSTRUCTIONS: &str = "These are frames of one doorbell or security camera 
     notification. Mention people, vehicles, animals and packages, and whether something was left \
     or taken. Do not guess who anyone is. Do not mention frames, images or the camera.";
 
+/// The notify services to call, without empty entries such as after a last comma.
+fn services() -> Vec<String> {
+    env("NOTIFY", "")
+        .split(',')
+        .map(|service| service.trim().trim_start_matches("notify.").to_owned())
+        .filter(|service| !service.is_empty())
+        .collect()
+}
+
 pub fn enabled() -> bool {
-    !env("NOTIFY", "").is_empty()
+    !services().is_empty()
 }
 
 /// Whether clips are described. This sends pictures to that AI Task's provider.
@@ -67,10 +76,10 @@ struct Target {
 
 async fn report(camera: &'static str, mut news: UnboundedReceiver<News>) {
     let tag = format!("ring-{camera}-{}", chrono::Utc::now().timestamp());
-    let mut targets: Vec<_> = env("NOTIFY", "")
-        .split(',')
-        .map(|target| Target {
-            service: target.trim().trim_start_matches("notify.").to_owned(),
+    let mut targets: Vec<_> = services()
+        .into_iter()
+        .map(|service| Target {
+            service,
             alerted: None,
             shown: Value::Null,
         })

@@ -16,7 +16,7 @@ Someone walks up to the door. The clip shows up in the `Ring` folder of Home Ass
 
 Preconditions: Doctor passed.
 
-1. Motion, then a doorbell press while it records. One clip, longer than 10 seconds and shorter than 20.
+1. Motion, then a doorbell press while it records. One clip of about 13 seconds: the 3 before the press and the 10 after it. A clip of 10 seconds means that the press did not make it longer.
 
 ```sh
 ring front_door_motion && recording && sleep 3 && house event.front_door_ding; saved 1
@@ -33,7 +33,7 @@ grep -E 'lost its session|reopening' "$EVIDENCE/recorder.log" | tail -2
 3. An event while Home Assistant is away. It is recorded once it is back, and there is exactly one new clip.
 
 ```sh
-gate && house offline && house hangup && sleep 1 && ring garage_motion && sleep 1 && house online; saved 1; echo "new clips: $(fresh | grep -c .)"
+idle && house offline && house hangup && sleep 1 && ring garage_motion && sleep 1 && house online; saved 1; echo "new clips: $(fresh | grep -c .)"
 ```
 
 4. Stop the recorder two seconds into a clip. It exits 0, a short clip of about 2 seconds is left, and there is no `.part` file. Then start it again.
@@ -44,5 +44,5 @@ ring front_door_motion && recording && sleep 2 && kill "$APP" && { wait "$APP"; 
 
 ## Gotchas
 
-- Every start replays the last events. One from the last 30 seconds is recorded again, by design, so step 4 may start another clip.
+- Every start replays the last events. One from the last 30 seconds is recorded again, by design, so step 4 may start another clip. The next `ring` waits for it.
 - The video goes from one local process to another over this Mac's own network address. The recorder has no setting for loopback.

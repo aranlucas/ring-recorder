@@ -25,7 +25,7 @@ ring front_door_motion && recording && house event.front_door_ding; saved 1; new
 2. Open the picture that the phone got first.
 
 ```sh
-gate && cp "$(clips | grep '\.jpg$' | tail -1)" "$EVIDENCE/phone-picture.jpg" && echo "$EVIDENCE/phone-picture.jpg"
+picture=$(news | jq -r '.shows | strings | select(endswith(".jpg"))' | head -1); [ -n "$picture" ] && cp "$EVIDENCE/clips/${picture#/media/local/Ring/}" "$EVIDENCE/phone-picture.jpg" && echo "$EVIDENCE/phone-picture.jpg"
 ```
 
 3. The camera refuses Live View three times. One message says `Doorbell, but Live View did not open`, with nothing to show, and no clip appears.

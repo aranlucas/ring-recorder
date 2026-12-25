@@ -643,6 +643,19 @@ async fn an_invalid_clip_length_stops_the_start() {
 }
 
 #[tokio::test]
+async fn an_invalid_clip_length_on_demand_does_not_open_the_camera() {
+    let home = Home::start("length-on-demand", Camera::default()).await;
+    let mut command = home.command();
+    let run = command.arg("front_door").env("CLIP_SECONDS", "1m").output();
+    let output = tokio::time::timeout(Duration::from_secs(10), run).await;
+    let output = output.expect("the recorder went on").unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.starts_with("Error: CLIP_SECONDS"), "{message}");
+    assert!(!home.dir.join("clips/front_door").exists());
+}
+
+#[tokio::test]
 async fn health_passes_when_home_assistant_accepts_the_token() {
     let home = Home::start("health-ok", Camera::default()).await;
     let status = home.command().arg("--health").status().await.unwrap();

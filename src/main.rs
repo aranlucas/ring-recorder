@@ -78,6 +78,10 @@ async fn main() -> Result<()> {
         cameras.iter().all(|c| CAMERAS.contains(&c.as_str())),
         "unknown camera"
     );
+    if !supervised {
+        // A bad value must not open Live View first.
+        seconds("CLIP_SECONDS", 60)?;
+    }
     cameras.sort();
     cameras.dedup();
     let results =

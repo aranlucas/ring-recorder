@@ -239,6 +239,9 @@ async fn stream_events(cameras: &Cameras, seen: &mut Seen) -> Result<()> {
 }
 
 async fn listen() -> Result<()> {
+    // A bad value must stop the start, not lose the first event.
+    seconds("CLIP_SECONDS", 60)?;
+    seconds("MAX_CLIP_SECONDS", 180)?;
     tokio::spawn(async {
         loop {
             if let Err(e) = maintain() {

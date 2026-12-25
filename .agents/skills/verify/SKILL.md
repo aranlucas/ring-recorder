@@ -1,74 +1,106 @@
 ---
 name: verify
-description: Verify ring-recorder by recording from a fake Home Assistant and a real WebRTC camera on loopback, keeping the MP4 clips, and looking at them. Use after changing recording, reconnects, the MP4 writer, notifications, the health check or a media dependency. Skip for docs-only changes.
+description: Verify ring-recorder by running the real recorder against a stand-in Home Assistant with a real WebRTC camera, then looking at the clips, pictures and notifications it makes. Use after changing recording, reconnects, the MP4 writer, notifications, clean-up of old clips, the health check or a media dependency. Skip for docs-only changes.
 ---
 
 # Verify ring-recorder
 
-`cargo test` deletes the clips it records. This skill keeps them, so you can see what a person would get on their phone.
+`cargo test` checks numbers and deletes its clips. This keeps them, so you can see what a person would get on their phone.
 
-**Do not point it at a real Home Assistant without an explicit go-ahead.** That opens Live View on a real camera and can send real notifications.
+**Never point it at a real Home Assistant.** That opens Live View on a real camera and can send real notifications. Nothing here can: the recorder starts with an empty environment, so an `HA_URL` or `NOTIFY` in your shell does not reach it.
+
+Run everything from the repository root in one zsh or bash shell. You need Rust, Node, `jq`, `lsof` and network for the crates and ffmpeg.
 
 ## Launch
 
-Needs Rust, and `ffmpeg` with `ffprobe` to look at the clips. No camera, token, network or fixed port. Run everything in one shell, from the repo root. A cold build takes several minutes.
+This builds a copy of your working tree, without ignored files and without any `.env*`, with a temporary home folder. The checkout stays untouched, and runs can go side by side. A cold build takes one to several minutes.
 
 ```sh
-cargo build --locked && cargo test --locked --no-run
-OUT=$(mktemp -d); mkdir "$OUT/clips"
-# record <test>...: run these cases from tests/e2e.rs against the real binary and keep their files
-record() { TMPDIR=$OUT KEEP_CLIPS=1 cargo test --locked --test e2e -- --nocapture "$@"; }
-probe() { ffprobe -v error -show_entries stream=codec_name,width,height,duration,nb_frames -of compact "$1"; }
+REPO=$PWD; RUN=$(cd "$(mktemp -d)" && pwd -P); EVIDENCE=${VERIFY_EVIDENCE:-$(mktemp -d)}; COPY=$RUN/app APP= HOUSE= CHECKED=
+echo "run: $RUN evidence: $EVIDENCE"
+ISO=(env -i PATH="$PATH" HOME="$RUN/home" TMPDIR="$RUN/tmp" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}")
+iso() { "${ISO[@]}" "$@" < /dev/null; }
+files() { (cd "$REPO" && comm -23 <(git ls-files -co --exclude-standard | sort -u) <(git ls-files -d | sort -u) | grep -vE '(^|/)\.env'); }
+sums() { files | (cd "$REPO" && tr '\n' '\0' | xargs -0 shasum 2> /dev/null); }
+ours() { pgrep -f "^(${RUN:?}/|[^ ]*(cargo|rustc|npm|node) .*$RUN/)"; }
+until_ok() { local i; for i in $(seq 300); do "$@" > /dev/null 2>&1 && return; sleep 0.2; done; echo "FAILED: waited 60 s for: $*"; return 1; }
+start() {
+  URL=$(cat "$RUN/url") && : > "$EVIDENCE/recorder.log" || return 1
+  RECORDER=("${ISO[@]}" HA_URL="$URL" HA_TOKEN_FILE="$RUN/token" CLIPS_DIR="$EVIDENCE/clips" CLIP_SECONDS=10 MAX_CLIP_SECONDS=20 NOTIFY=notify.phone DESCRIBE_WITH=ai_task.stand_in "$RUN/ring-recorder")
+  "${RECORDER[@]}" >> "$EVIDENCE/recorder.log" 2>&1 < /dev/null & APP=$!
+  until_ok grep '^Listening for' "$EVIDENCE/recorder.log"
+}
+launch() {
+  [ -n "$RUN" ] && mkdir -p "$RUN/home" "$RUN/tmp" "$COPY" "$EVIDENCE/clips" && ln -s "$EVIDENCE/clips" "$RUN/clips" || return 1
+  SUMS=$(sums); files | tar -C "$REPO" -cf - -T - | tar -xf - -C "$COPY" || return 1
+  (cd "$COPY" && iso cargo test --locked --no-run --test e2e --message-format json --manifest-path "$COPY/Cargo.toml" > "$RUN/build.json" &&
+    cp target/debug/ring-recorder "$RUN/" && cp "$(jq -r 'select(.target.name? == "e2e") | .executable' "$RUN/build.json")" "$RUN/stand-in" &&
+    iso npm install --silent --prefix "$RUN/tools" @ffmpeg-installer/ffmpeg@1.1.0) > "$EVIDENCE/build.log" 2>&1 || return 1
+  BUILT=$(shasum "$RUN/ring-recorder" "$RUN/stand-in") && FFMPEG=$(ls "$RUN"/tools/node_modules/@ffmpeg-installer/*/ffmpeg) || return 1
+  "${ISO[@]}" STAND_IN="$RUN" "$RUN/stand-in" --ignored --exact stand_in --nocapture > "$EVIDENCE/house.log" 2>&1 < /dev/null & HOUSE=$!
+  until_ok test -s "$RUN/url" && start
+}
+launch; echo "launch $?"
 ```
 
-Ready when both cargo commands exit 0.
+`launch 0` means that the recorder listens. If not, read the logs in `$EVIDENCE`, clean up and stop.
+
+## Doctor
+
+```sh
+checks() {
+  iso "$FFMPEG" -version > /dev/null && jq --version > /dev/null && echo "tools work" &&
+    [ -n "$SUMS" ] && [ "$SUMS" = "$(sums)" ] && [ -n "$BUILT" ] && [ "$BUILT" = "$(shasum "$RUN/ring-recorder" "$RUN/stand-in")" ] && echo "build is current" &&
+    [ "$(lsof -a -p "$HOUSE" -nP -iTCP -sTCP:LISTEN -Fn | grep '^n')" = "n$(echo "$URL" | cut -d/ -f3)" ] && echo "stand-in is ours, on loopback only: $URL" &&
+    [ "$(ps -ww -o command= -p "$APP")" = "$RUN/ring-recorder" ] && lsof -a -p "$APP" -nP -iTCP -sTCP:ESTABLISHED -Fn | grep -q -- "->$(echo "$URL" | cut -d/ -f3)$" && echo "recorder is ours and connected" &&
+    "${RECORDER[@]}" --health && ! grep '^cleanup:' "$EVIDENCE/recorder.log" && echo "clips folder is usable"
+}
+doctor() { CHECKED=; checks > "$EVIDENCE/doctor.txt" 2>&1 && CHECKED=1; cat "$EVIDENCE/doctor.txt"; [ -n "$CHECKED" ] || { echo "STOP: Doctor failed"; return 1; }; }
+doctor
+```
+
+Expect six lines, with `Home Assistant accepted the token` as the fifth. The checks stop at the first that fails, and every helper below refuses to run until all have passed.
+
+## Helpers
+
+```sh
+gate() { [ -n "$CHECKED" ] || { echo "STOP: Doctor has not passed" >&2; return 1; }; kill -0 "$HOUSE" && kill -0 "$APP"; }
+clips() { find "$EVIDENCE/clips" -type f | sort; }
+fresh() { find "$EVIDENCE/clips" -name '*.mp4' -newer "$RUN/mark" | sort; }
+mark() { gate && touch "$RUN/mark" && SEEN=$(grep -c . "$EVIDENCE/house.log"); }
+obeyed() { [ "$(grep -c '"did"' "$EVIDENCE/house.log")" = "$(grep -c . "$RUN/commands")" ]; }
+house() { gate && echo "$1" >> "$RUN/commands" && until_ok obeyed; }
+ring() { mark && house "event.$1"; }
+recording() { gate && until_ok find_part; }
+find_part() { [ -n "$(find "$EVIDENCE/clips" -name '*.part' -size +0)" ]; }
+settled() { [ "$(fresh | grep -c .)" -ge "$1" ] && [ -z "$(find "$EVIDENCE/clips" -name '*.part' -newer "$RUN/mark")" ]; }
+saved() { gate && until_ok settled "$1" && fresh | while read -r clip; do play "$clip"; done; }
+play() { echo "$1"; iso "$FFMPEG" -hide_banner -nostdin -i "$1" -f null - 2>&1 | grep -E 'Duration|Stream.*(Video|Audio): (h264|opus)|Lsize=|rror|nvalid|orrupt' | tr '\r' '\n' | cut -c1-120; }
+frame() { gate && iso "$FFMPEG" -v error -nostdin -y -ss "$2" -i "$1" -frames:v 1 "$EVIDENCE/$3.png" && echo "$EVIDENCE/$3.png"; }
+after() { tail -n +$((SEEN + 1)) "$EVIDENCE/house.log" | grep -F -- "$1"; }
+news() { gate && { [ -z "$1" ] || until_ok after "$1"; } && tail -n +$((SEEN + 1)) "$EVIDENCE/house.log" | grep '^{' | jq -c 'select(.type) | if .domain == "ai_task" then {asked: .service_data.entity_id, picture} else .service_data | {title, message, shows: (.data.video // .data.image), quiet: (.data.alert_once // false)} end'; }
+```
+
+`ring` makes a camera event happen: `front_door_motion`, `front_door_ding` or `garage_motion`. `house` changes the stand-in: `hangup`, `offline`, `online`, `busy` or `ready`. `saved 1` waits for one clip since that event and plays all new ones to the end. `fresh` lists them. `news TEXT` waits for a message with that text, then prints all that the phone and the AI Task got since the last `ring`. Clips here end 10 seconds after the last event and after 20 in total, not 60 and 180. Any `FAILED:` line is a finding.
 
 ## Drive
 
-1. Record a motion event that turns into a doorbell press, with notifications. The log says `Triggered by event.front_door_motion`, then `..._ding`. One `.mp4` and one `.jpg` are left, and no `.part` file.
+[features/README.md](features/README.md) lists each feature. Run the files your change touches, or all of them for a change to shared code or a dependency.
 
-```sh
-record one_notification_follows_the_clip
-find "$OUT" -type f | grep clips
-```
+## Evidence
 
-2. Look at the clip. It has an `h264` stream of 320x180 and an `opus` stream of about the same length, 4 seconds or more. It decodes without errors. View `frame.png` and the `.jpg`: both show colour bars and a running clock, not a grey or smeared picture.
-
-```sh
-CLIP=$(find "$OUT" -name '*.mp4' | head -1)
-probe "$CLIP"; ffmpeg -v error -i "$CLIP" -f null - && echo decodes
-ffmpeg -v error -y -i "$CLIP" -ss 2 -frames:v 1 "$OUT/frame.png"; cp "${CLIP%.mp4}.jpg" "$OUT/still.jpg"
-```
-
-If your change is about another case, pass its test name to `record` and probe those clips too.
-
-Then try to break it:
-
-3. Home Assistant drops the connection in the middle, and a stop arrives while recording. The first case leaves two clips that both decode, the second leaves one short clip, and neither leaves a `.part` file.
-
-```sh
-record a_disconnect_does_not_cut_the_event_short stopping_saves_the_clip
-for clip in $(find "$OUT"/ring-e2e-disconnect-* "$OUT"/ring-e2e-stop-* -name '*.mp4'); do probe "$clip" | head -1; ffmpeg -v error -i "$clip" -f null - && echo decodes; done
-find "$OUT" -name '*.part'
-```
-
-4. Run the binary by hand with nothing to connect to. `--health` exits 1, and `kitchen` exits 1 with `unknown camera`. The listener keeps retrying with `listener disconnected`, and exits 0 on SIGTERM.
-
-```sh
-export HA_URL=ws://127.0.0.1:1/api/websocket CLIPS_DIR=$OUT/clips
-./target/debug/ring-recorder --health; echo "exit $?"
-./target/debug/ring-recorder kitchen; echo "exit $?"
-./target/debug/ring-recorder & PID=$!; sleep 4; kill $PID; wait $PID; echo "exit $?"
-```
-
-Not covered: a real Ring camera, a real Home Assistant, a phone showing the notification, and the Docker image.
+Clips, pictures and logs go in `$EVIDENCE`, outside the repository. Open every picture. Pair each action with the clip or `news` line it caused.
 
 ## Clean up
 
 ```sh
-unset HA_URL CLIPS_DIR; rm -rf "${OUT:?}"
+[ -d "${RUN:?}" ] && { ours | xargs kill 2> /dev/null; for i in $(seq 20); do [ -z "$(ours)" ] && break; sleep 0.5; done; ours | xargs kill -9 2> /dev/null; sleep 0.2; }
+if [ -z "$(ours)" ]; then rm -rf "${RUN:?}" && echo "all processes stopped"; else echo "STILL RUNNING:"; ours; fi; CHECKED=
+ls "$EVIDENCE"; echo "evidence: $EVIDENCE"; git --no-optional-locks status --short
 ```
+
+Expect `all processes stopped`. If something is `STILL RUNNING`, run the block again. It finds processes by the run's own unique folder, so it also works after a crash, after Ctrl-C, or in a new shell once you set `RUN` and define `ours`. Keep `$EVIDENCE`. The checkout must show only your own changes.
 
 ## Report
 
-Give the `ffprobe` line for each clip, the frame you looked at, and the result of each break attempt. Say what was not covered.
+Give each step you ran, the `play` or `news` line that proves it, the pictures you looked at and the evidence path. Say that a real Ring camera, a real Home Assistant, a phone and the Docker image were not covered.

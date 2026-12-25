@@ -609,6 +609,20 @@ async fn a_cleanup_failure_does_not_stop_a_recording() {
 }
 
 #[tokio::test]
+async fn an_invalid_clip_length_stops_the_start() {
+    let home = Home::start("length", Camera::default()).await;
+    for name in ["CLIP_SECONDS", "MAX_CLIP_SECONDS"] {
+        let mut command = home.command();
+        let run = command.env(name, "1m").output();
+        let output = tokio::time::timeout(Duration::from_secs(10), run).await;
+        let output = output.expect("the recorder started").unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.starts_with(&format!("Error: {name}")), "{message}");
+    }
+}
+
+#[tokio::test]
 async fn health_passes_when_home_assistant_accepts_the_token() {
     let home = Home::start("health-ok", Camera::default()).await;
     let status = home.command().arg("--health").status().await.unwrap();
@@ -645,7 +659,8 @@ async fn one_notification_follows_the_clip() {
     let home = Home::start("notify", Camera::default()).await;
     let mut command = home.command();
     command
-        .env("NOTIFY", "notify.mobile_app_phone")
+        // The last comma must not add a phone without a name.
+        .env("NOTIFY", "notify.mobile_app_phone,")
         .env("DESCRIBE_WITH", "ai_task.vision");
     let _recorder = command.spawn().unwrap();
     home.subscribed().await;

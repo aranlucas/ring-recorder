@@ -9,15 +9,18 @@ description: Verify ring-recorder by running the real recorder against a stand-i
 
 **Never point it at a real Home Assistant.** That opens Live View on a real camera and can send real notifications. Nothing here can: the recorder starts with an empty environment, so an `HA_URL` or `NOTIFY` in your shell does not reach it.
 
-Run everything from the repository root in one zsh or bash shell. You need Rust, Node, `jq`, `lsof` and network for the crates and ffmpeg.
+Run everything from the repository root in one zsh or bash shell. You need macOS, Rust, Node, `jq`, `lsof` and network for the crates and ffmpeg.
 
 ## Launch
 
 This builds a copy of your working tree, without ignored files and without any `.env*`, with a temporary home folder. The checkout stays untouched, and runs can go side by side. A cold build takes one to several minutes.
 
 ```sh
-REPO=$PWD; RUN=$(mktemp -d) && : > "$RUN/.verify-run" && RUN=$(cd "$RUN" && pwd -P) || RUN=; EVIDENCE=${VERIFY_EVIDENCE:-$(mktemp -d)}; COPY=$RUN/app APP= HOUSE= CHECKED=
-printf 'RUN=%q EVIDENCE=%q\n' "$RUN" "$EVIDENCE"
+REPO=$PWD; OWNER=
+RUN=$(mktemp -d) && RUN=$(cd "$RUN" && pwd -P) && : > "$RUN/.verify-run" &&
+  OWNER=$(stat -f '%d:%i:%B:%N' "$RUN" "$RUN/.verify-run") || RUN=
+EVIDENCE=${VERIFY_EVIDENCE:-$(mktemp -d)}; COPY=$RUN/app APP= HOUSE= CHECKED=
+printf 'RUN=%q OWNER=%q EVIDENCE=%q\n' "$RUN" "$OWNER" "$EVIDENCE"
 ISO=(env -i PATH="$PATH" HOME="$RUN/home" TMPDIR="$RUN/tmp" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}")
 iso() { "${ISO[@]}" "$@" < /dev/null; }
 files() { (cd "$REPO" && comm -23 <(git -c core.quotePath=false ls-files -co --exclude-standard | sort -u) <(git -c core.quotePath=false ls-files -d | sort -u) | grep -vE '(^|/)\.env'); }
@@ -30,7 +33,7 @@ start() {
   until_ok grep '^Listening for' "$EVIDENCE/recorder.log"
 }
 launch() {
-  [ -n "$RUN" ] && mkdir -p "$RUN/home" "$RUN/tmp" "$COPY" "$EVIDENCE/clips" && ln -s "$EVIDENCE/clips" "$RUN/clips" || return 1
+  [ -n "$RUN" ] && cd "$RUN" && mkdir -p "$RUN/home" "$RUN/tmp" "$COPY" "$EVIDENCE/clips" && ln -s "$EVIDENCE/clips" "$RUN/clips" || return 1
   SUMS=$(sums); files | tar -C "$REPO" -cf "$RUN/copy.tar" -T - && tar -xf "$RUN/copy.tar" -C "$COPY" || return 1
   (cd "$COPY" && iso cargo test --locked --no-run --test e2e --message-format json --manifest-path "$COPY/Cargo.toml" > "$RUN/build.json" &&
     cp target/debug/ring-recorder "$RUN/" && cp "$(jq -r 'select(.target.name? == "e2e") | .executable' "$RUN/build.json")" "$RUN/stand-in" &&
@@ -39,7 +42,7 @@ launch() {
   "${ISO[@]}" STAND_IN="$RUN" "$RUN/stand-in" --ignored --exact stand_in --nocapture > "$EVIDENCE/house.log" 2>&1 < /dev/null & HOUSE=$!
   until_ok test -s "$RUN/url" && start
 }
-launch; echo "launch $?"
+launch; echo "launch $?"; cd "$REPO"
 ```
 
 `launch 0` means that the recorder listens. If not, read the logs in `$EVIDENCE`, clean up and stop.
@@ -104,13 +107,37 @@ Clips, pictures and logs go in `$EVIDENCE`, outside the repository. Open every p
 Run this after every Launch, also a failed one. In a new shell, first paste the `RUN=` line that Launch printed.
 
 ```sh
-ours() { [ -n "$RUN" ] && { pgrep -f "^($RUN/|[^ ]*(cargo|rustc|npm|node) .*$RUN/)"; lsof -a -u "$(id -u)" -d cwd -Fpn 2> /dev/null | awk -v run="$RUN/" -v me=$$ '/^p/ { p = substr($0, 2) } /^n/ && index(substr($0, 2) "/", run) == 1 && p != me { print p }'; } | sort -u; }
-[ -d "${RUN:?}" ] && { ours | xargs kill 2> /dev/null; for i in $(seq 20); do [ -z "$(ours)" ] && break; sleep 0.5; done; ours | xargs kill -9 2> /dev/null; sleep 0.2; }
-if [ -z "$(ours)" ]; then [ -f "${RUN:?}/.verify-run" ] && rm -rf "$RUN" && echo "all processes stopped"; else echo "STILL RUNNING:"; ours; fi; CHECKED=
-ls "$EVIDENCE"; echo "evidence: $EVIDENCE"; git --no-optional-locks status --short
+owned() {
+  [ -n "$RUN" ] && [ -n "$OWNER" ] && [ -f "$RUN/.verify-run" ] && [ ! -L "$RUN/.verify-run" ] && [ ! -s "$RUN/.verify-run" ] &&
+    [ "$OWNER" = "$(stat -f '%d:%i:%B:%N' "$RUN" "$RUN/.verify-run")" ]
+}
+ours() (
+  set -o pipefail
+  uid=$(id -u) && procs=$(ps -ww -U "$uid" -o pid=,comm=) && dirs=$(lsof -a -u "$uid" -d cwd -Fpn) || exit 1
+  printf '%s\n' "$procs" '---' "$dirs" | ROOT="$RUN/" awk -v me=$$ '
+    BEGIN { root = ENVIRON["ROOT"] }
+    /^---$/ { cwd = 1; next }
+    !cwd { p = $1; sub(/^ *[0-9]+ +/, ""); if (p == me) shell = 1; if (index($0, root) == 1) found[p] = 1; next }
+    /^p/ { p = substr($0, 2) }
+    /^n/ { if (p == me) here = 1; if (index(substr($0, 2) "/", root) == 1) found[p] = 1 }
+    END { if (!shell || !here || (me in found)) exit 1; for (p in found) print p }'
+)
+clean_up() {
+  local pids i
+  if [ "$PWD" = "$RUN" ]; then owned && cd "${REPO:?}" || return 1; fi
+  for i in {0..21}; do
+    owned && pids=$(ours) && owned || return 1
+    if [ -z "$pids" ]; then rm -rf "${RUN:?}" && echo "all processes stopped"; return; fi
+    if [ "$i" = 0 ]; then echo "$pids" | xargs kill; elif [ "$i" = 20 ]; then echo "$pids" | xargs kill -9; fi
+    sleep 0.5
+  done
+  return 1
+}
+CHECKED=
+clean_up && ls "$EVIDENCE" && echo "evidence: $EVIDENCE" && git --no-optional-locks status --short || { echo "STOP: check run ownership, processes and evidence"; false; }
 ```
 
-Expect `all processes stopped`. If something is `STILL RUNNING`, run the block again. It finds processes by the run's own unique folder, so it also works after a crash or after Ctrl-C. Keep `$EVIDENCE`. The checkout must show only your own changes.
+Launch runs inside its folder so cleanup can find a shell suspended by Ctrl-Z. If cleanup stops, check the printed Launch values and that both `ps` and `lsof` work, then retry. Suspended jobs may take 10 seconds to stop. Keep `$EVIDENCE`. The checkout must show only your own changes.
 
 ## Report
 

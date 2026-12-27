@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/aranlucas/ring-recorder/compare/v1.2.0...v1.2.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* start recording on a fresh install and keep doorbell follow-ups ([#30](https://github.com/aranlucas/ring-recorder/issues/30)) ([59bebb9](https://github.com/aranlucas/ring-recorder/commit/59bebb95d75c2b76dc3e3ec1978664305461b25d))
+
 ## [1.2.0](https://github.com/aranlucas/ring-recorder/compare/v1.1.0...v1.2.0) (2026-12-26)
 
 

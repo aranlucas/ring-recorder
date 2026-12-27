@@ -593,6 +593,23 @@ async fn a_doorbell_at_the_limit_gets_its_own_clip() {
 }
 
 #[tokio::test]
+async fn the_doorbell_follow_up_survives_reopening_live_view() {
+    let home = Home::start("doorbell-reopen", Camera::default()).await;
+    let _recorder = home.command().env("CLIP_SECONDS", "8").spawn().unwrap();
+    home.subscribed().await;
+    home.ring(MOTION);
+    home.recording().await;
+    // Extending by eight seconds would take this recording past its twelve-second cap.
+    sleep(Duration::from_millis(4800)).await;
+    home.ring(DING);
+    sleep(Duration::from_millis(300)).await;
+    home.hangup.send(()).unwrap();
+    // The reopened segment still belongs to the capped recording.
+    let clips = home.clips(3).await;
+    assert!(clips[2].video > 7., "{clips:?}");
+}
+
+#[tokio::test]
 async fn an_event_while_the_last_try_fails_is_recorded() {
     let camera = Camera {
         refuse: 3,

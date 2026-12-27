@@ -1,6 +1,8 @@
-# ring-recorder
+# Ring Recorder
 
-Rust recorder for Ring cameras. It watches Ring motion and doorbell events over Home Assistant's WebSocket API and records Ring Live View to MP4 clips with sound.
+Save Ring Live View as MP4 clips with audio when Home Assistant reports motion or a doorbell press. This Rust service subscribes to Home Assistant’s WebSocket API.
+
+![A doorbell camera looks out over a warmly lit porch as a cat crosses the mat.](docs/images/cover.jpg)
 
 ## Run
 

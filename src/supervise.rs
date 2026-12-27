@@ -45,6 +45,8 @@ async fn cover(
     let cap = Instant::now() + seconds("MAX_CLIP_SECONDS", 180)?;
     let mut end = None;
     let mut retries = RETRIES.iter();
+    // A follow-up belongs to the event, even if Live View restarts before the cap.
+    let mut uncovered = None;
     // All senders are gone when we are shutting down.
     while !events.is_closed() {
         maintain()?;
@@ -58,9 +60,7 @@ async fn cover(
         let mut hold = child.stdin.take();
         let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).lines();
         let mut open = true;
-        // Events this recorder can still cover, and ones it cannot.
         let mut extended = None;
-        let mut uncovered = None;
         loop {
             tokio::select! {
                 line = lines.next_line() => match line? {

@@ -216,13 +216,14 @@ fn cleanup(root: &Path, limit: u64) -> Result<()> {
 
 fn maintain() -> Result<()> {
     // A new setup has no clips folder yet, and measuring its free space needs one.
-    fs::create_dir_all(root())?;
+    let root = root();
+    fs::create_dir_all(&root)?;
     // Only a full disk may stop a recording, not a clip that could not be tidied.
-    if let Err(e) = cleanup(&root(), 5_000_000_000) {
+    if let Err(e) = cleanup(&root, 5_000_000_000) {
         eprintln!("cleanup: {e:#}");
     }
     ensure!(
-        fs2::available_space(root())? >= 2_000_000_000,
+        fs2::available_space(&root)? >= 2_000_000_000,
         "less than 2 GB free"
     );
     Ok(())

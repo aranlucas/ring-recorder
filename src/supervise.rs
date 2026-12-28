@@ -5,12 +5,16 @@ use crate::{
     seconds,
 };
 use anyhow::{Context, Result};
-use std::{process::Stdio, time::Duration};
+use std::{
+    pin::pin,
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
-    sync::mpsc::UnboundedReceiver,
-    time::{Instant, sleep, sleep_until},
+    io::{AsyncBufReadExt, BufReader, Lines},
+    process::{Child, ChildStdout, Command},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 // Pauses before reopening a Live View that failed or ended early.
@@ -57,27 +61,19 @@ async fn cover(
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
-        let mut hold = child.stdin.take();
         let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).lines();
-        let mut open = true;
         let mut extended = None;
-        loop {
+        let stop_requested = loop {
             tokio::select! {
                 line = lines.next_line() => match line? {
                     Some(line) if line == RECORDING => {
                         end.get_or_insert_with(|| (Instant::now() + clip).min(cap));
                     }
-                    Some(line) => {
-                        if let Some(name) = line.strip_prefix(STARTED) {
-                            let _ = news.send(News::Started(name.to_owned()));
-                        } else if let Some(name) = line.strip_prefix(SAVED) {
-                            let _ = news.send(News::Saved(name.to_owned()));
-                        }
-                    }
-                    None => break,
+                    Some(line) => report(&news, &line),
+                    None => break false,
                 },
-                event = events.recv(), if open => match event {
-                    Some(event) if hold.is_some() => {
+                event = events.recv() => match event {
+                    Some(event) => {
                         extended = extended.max(Some(event));
                         let _ = news.send(News::Event(event));
                         // Before the first keyframe there is nothing to extend yet.
@@ -87,23 +83,26 @@ async fn cover(
                             uncovered = Some(event);
                         }
                     }
-                    Some(event) => uncovered = uncovered.max(Some(event)),
-                    None => {
-                        open = false;
-                        hold = None;
-                    }
+                    None => break true,
                 },
-                _ = sleep_until(end.unwrap_or(cap)), if hold.is_some() => hold = None,
+                _ = sleep_until(end.unwrap_or(cap)) => break true,
             }
-        }
-        let status = child.wait().await?;
+        };
+        let mut exit = pin!(finish(&mut child, lines, &news, Duration::from_secs(5)));
+        let status = loop {
+            tokio::select! {
+                status = &mut exit => break status?,
+                // Events during teardown belong to the next recording.
+                Some(event) = events.recv(), if stop_requested => uncovered = uncovered.max(Some(event)),
+            }
+        };
         if !status.success() {
             eprintln!("{camera} recorder exited with {status}");
         }
         // It ran to the end we chose.
-        if hold.is_none() {
+        if stop_requested {
             maintain()?;
-            return Ok(uncovered.filter(|_| open));
+            return Ok(uncovered.filter(|_| !events.is_closed()));
         }
         let left = end.unwrap_or(cap).saturating_duration_since(Instant::now());
         match retries.next() {
@@ -116,4 +115,89 @@ async fn cover(
         }
     }
     Ok(None)
+}
+
+fn report(news: &UnboundedSender<News>, line: &str) {
+    if let Some(name) = line.strip_prefix(STARTED) {
+        let _ = news.send(News::Started(name.to_owned()));
+    } else if let Some(name) = line.strip_prefix(SAVED) {
+        let _ = news.send(News::Saved(name.to_owned()));
+    }
+}
+
+/// Closing stdin asks the recorder to save. Give it time to report the clip
+/// and close WebRTC, within the listener's eight-second shutdown budget.
+async fn finish(
+    child: &mut Child,
+    mut lines: Lines<BufReader<ChildStdout>>,
+    news: &UnboundedSender<News>,
+    grace: Duration,
+) -> Result<ExitStatus> {
+    drop(child.stdin.take());
+    let exit = async {
+        while let Some(line) = lines.next_line().await? {
+            report(news, &line);
+        }
+        child.wait().await
+    };
+    let status = match timeout(grace, exit).await {
+        Ok(status) => status,
+        Err(_) => {
+            eprintln!("recorder did not stop within {grace:?}, killing it");
+            child.start_kill()?;
+            timeout(Duration::from_secs(1), child.wait())
+                .await
+                .context("recorder did not exit after kill")?
+        }
+    };
+    Ok(status?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    async fn stop(script: &str, grace: Duration) -> (ExitStatus, UnboundedReceiver<News>) {
+        let mut child = Command::new("sh")
+            .env_clear()
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let (news, received) = unbounded_channel();
+        let status = timeout(
+            Duration::from_secs(3),
+            finish(&mut child, lines, &news, grace),
+        )
+        .await
+        .expect("supervisor stuck")
+        .unwrap();
+        assert!(child.id().is_none(), "recorder not reaped");
+        (status, received)
+    }
+
+    #[tokio::test]
+    async fn stopping_forwards_the_final_clip() {
+        let (status, mut news) = stop(
+            "read line; echo 'saved garage/clip'",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(status.success());
+        assert!(matches!(news.try_recv(), Ok(News::Saved(name)) if name == "garage/clip"));
+    }
+
+    #[tokio::test]
+    async fn a_stuck_recorder_is_reaped_even_if_it_closed_stdout() {
+        // Replace the shell so that killing it never leaves a sleeping grandchild.
+        for script in ["exec sleep 30", "exec 1>&-; exec sleep 30"] {
+            let (status, _) = stop(script, Duration::from_millis(100)).await;
+            assert_eq!(status.signal(), Some(9));
+        }
+    }
 }

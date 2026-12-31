@@ -38,3 +38,5 @@ docker buildx build --platform linux/arm64 -t ring-recorder .
 ```
 
 The tests need no hardware or Home Assistant.
+
+Run `pnpm install --frozen-lockfile` and `pnpm check` for Rust formatting, Clippy, the Rust tests, and the Vitest suite. The wrapper tests use a temporary directory and a stand-in for Cargo. They check how the development launcher passes and removes its token file.

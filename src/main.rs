@@ -81,6 +81,7 @@ async fn main() -> Result<()> {
     if !supervised {
         // A bad value must not open Live View first.
         seconds("CLIP_SECONDS", 60)?;
+        maintain()?;
     }
     cameras.sort();
     cameras.dedup();

@@ -20,6 +20,8 @@ use tokio::{
 // Pauses before reopening a Live View that failed or ended early.
 const RETRIES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
 const WORTH_REOPENING: Duration = Duration::from_secs(1);
+// With no more than this left, the events of a clip count as recorded.
+const NEARLY_DONE: Duration = Duration::from_secs(4);
 
 /// Records one camera's events until `events` closes. This is the only owner of
 /// the recorder process and its deadline, so no event can fall between clips.
@@ -63,10 +65,12 @@ async fn cover(
             .spawn()?;
         let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).lines();
         let mut extended = None;
+        let mut recorded = false;
         let stop_requested = loop {
             tokio::select! {
                 line = lines.next_line() => match line? {
                     Some(line) if line == RECORDING => {
+                        recorded = true;
                         end.get_or_insert_with(|| (Instant::now() + clip).min(cap));
                     }
                     Some(line) => report(&news, &line),
@@ -110,6 +114,7 @@ async fn cover(
                 eprintln!("{camera} reopening Live View for {}s", left.as_secs());
                 sleep(*pause).await;
             }
+            _ if recorded && left <= NEARLY_DONE.min(clip / 2) => return Ok(uncovered),
             // An event may have come while this recorder was already failing.
             _ => return Ok(uncovered.max(extended)),
         }

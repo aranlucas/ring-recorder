@@ -1,6 +1,9 @@
 {
   "name": "ring-recorder-dev",
   "private": true,
+  "portless": {
+    "proxy": false
+  },
   "scripts": {
     "dev": "varlock run --inject vars -- ./scripts/dev.sh",
     "env:check": "varlock load",

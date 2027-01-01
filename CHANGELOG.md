@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.2](https://github.com/aranlucas/ring-recorder/compare/v1.2.1...v1.2.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* stop a stuck recorder from blocking later clips ([#32](https://github.com/aranlucas/ring-recorder/issues/32)) ([97c56b8](https://github.com/aranlucas/ring-recorder/commit/97c56b883d50842ac470b701cfd8cd0cb363215d))
+* stop repeat recordings and check free space on demand ([#35](https://github.com/aranlucas/ring-recorder/issues/35)) ([bd5482c](https://github.com/aranlucas/ring-recorder/commit/bd5482c8885abf881b07a9802a22d0352893d75d))
+
 ## [1.2.1](https://github.com/aranlucas/ring-recorder/compare/v1.2.0...v1.2.1) (2026-12-27)
 
 

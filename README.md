@@ -28,6 +28,9 @@ The image has no shell, so use an exec-form health check: `["/recorder", "--heal
 
 ## Develop
 
+The recorder connects to Home Assistant as a client. It has no HTTP listener, so
+the Portless configuration keeps the recording process off the local proxy.
+
 `pnpm install`, then `pnpm dev` runs the recorder through `varlock run`. `.env.schema` declares the variables and loads their values from the `/ring-recorder` folder (`dev` environment) of our Infisical. It needs the `infisical-personal-dev` Keychain entry. Without it, set `NO_INFISICAL=true` and supply `HA_TOKEN` yourself. Put `HA_TOKEN` (a Home Assistant long-lived token) in that folder. `pnpm env:check` validates the setup. Extra arguments go to the recorder, for example `pnpm dev --health`.
 
 ## Build

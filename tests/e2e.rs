@@ -579,6 +579,21 @@ async fn records_on_demand() {
 }
 
 #[tokio::test]
+async fn recording_on_demand_also_deletes_expired_clips() {
+    let home = Home::start("demand-cleanup", Camera::default()).await;
+    let garage = home.dir.join("clips/garage");
+    fs::create_dir(&garage).unwrap();
+    let expired = garage.join("2026-01-01_00-00-00.mp4");
+    let month = Duration::from_secs(31 * 86400);
+    fs::File::create(&expired)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now() - month))
+        .unwrap();
+    let status = home.command().arg("front_door").status().await.unwrap();
+    assert!(status.success());
+    assert!(!expired.exists());
+}
+
+#[tokio::test]
 async fn a_doorbell_at_the_limit_gets_its_own_clip() {
     let home = Home::start("limit", Camera::default()).await;
     let mut short = home.command();
@@ -820,6 +835,23 @@ async fn says_when_live_view_did_not_open() {
     let message = home.calls.lock().unwrap()[0]["service_data"]["message"].clone();
     assert_eq!(message, "Doorbell, but Live View did not open");
     assert_eq!(home.offers.load(SeqCst), 3);
+}
+
+#[tokio::test]
+async fn an_extended_clip_that_ends_early_is_not_recorded_again() {
+    let home = Home::start("covered", Camera::default()).await;
+    let _recorder = home.recorder();
+    home.subscribed().await;
+    home.ring(MOTION);
+    home.recording().await;
+    sleep(Duration::from_secs(1)).await;
+    home.ring(MOTION);
+    // Live View ends too close to the chosen end to be worth reopening.
+    sleep(Duration::from_millis(1000)).await;
+    home.hangup.send(()).unwrap();
+    home.clips(1).await;
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(home.offers.load(SeqCst), 1);
 }
 
 /// Not a test: Home Assistant and its cameras, to run the recorder against by

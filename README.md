@@ -6,7 +6,7 @@ Save Ring Live View as MP4 clips with audio when Home Assistant reports motion o
 
 ## Run
 
-Use `ghcr.io/aranlucas/ring-recorder:v1.0.0` with host networking and two mounts: `/clips` for output and `/run/ha-token` for a Home Assistant long-lived token (read-only). The Docker Compose configuration lives in the `aranlucas/homelab` repo (`hosts/mac-mini/homeassistant/compose.yaml`).
+Use `ghcr.io/aranlucas/ring-recorder:v1.2.1` with host networking and two mounts: `/clips` for output and `/run/ha-token` for a Home Assistant long-lived token (read-only). The Docker Compose configuration lives in the `aranlucas/homelab` repo (`hosts/mac-mini/homeassistant/compose.yaml`).
 
 | Variable | Default |
 | --- | --- |
@@ -28,7 +28,7 @@ The image has no shell, so use an exec-form health check: `["/recorder", "--heal
 
 ## Develop
 
-`pnpm install`, then `pnpm dev` runs the recorder through `varlock run`. `.env.schema` declares the variables and loads their values from the `/ring-recorder` folder (`dev` environment) of our Infisical. It needs the `infisical-personal-dev` Keychain entry. Without it, set `NO_INFISICAL=true` and supply `HA_TOKEN` yourself. Put `HA_TOKEN` (a Home Assistant long-lived token) in that folder. `pnpm env:check` validates the setup. Extra arguments go to the recorder, for example `pnpm dev -- --health`.
+`pnpm install`, then `pnpm dev` runs the recorder through `varlock run`. `.env.schema` declares the variables and loads their values from the `/ring-recorder` folder (`dev` environment) of our Infisical. It needs the `infisical-personal-dev` Keychain entry. Without it, set `NO_INFISICAL=true` and supply `HA_TOKEN` yourself. Put `HA_TOKEN` (a Home Assistant long-lived token) in that folder. `pnpm env:check` validates the setup. Extra arguments go to the recorder, for example `pnpm dev --health`.
 
 ## Build
 
